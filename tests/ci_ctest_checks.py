@@ -211,8 +211,16 @@ def main():
     vscode_settings = vscode_settings_path.read_text(encoding="utf-8")
     vscode_tasks = vscode_tasks_path.read_text(encoding="utf-8")
     vscode_launch = vscode_launch_path.read_text(encoding="utf-8")
+    vscode_settings_config = json.loads(
+        "\n".join(
+            line for line in vscode_settings.splitlines()
+            if not line.lstrip().startswith("//")
+        )
+    )
     require('"cmake.useCMakePresets": "always"' in vscode_settings,
             "VS Code should configure through repository CMake presets")
+    require(vscode_settings_config.get("cmake.buildArgs") == [],
+            "VS Code workspace settings should neutralize inherited CMake build arguments")
     require('"qt-qml.qmlls.enabled": true' in vscode_settings and
             '"--build-dir=${workspaceFolder}/build"' in vscode_settings,
             "VS Code should provide QML language-server build metadata")

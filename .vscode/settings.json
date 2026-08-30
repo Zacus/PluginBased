@@ -3,6 +3,8 @@
     "cmake.useCMakePresets": "always",
     "cmake.configureOnOpen": true,
     "cmake.autoRefreshIntelliSense": true,
+    // Presets own all build arguments; do not inherit user-level -D configure options.
+    "cmake.buildArgs": [],
     // clangd 配置
     "clangd.arguments": [
         "--compile-commands-dir=${workspaceFolder}/build",
