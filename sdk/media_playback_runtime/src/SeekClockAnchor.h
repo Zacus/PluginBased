@@ -25,12 +25,12 @@ public:
         m_generation = generation;
         m_target = target;
         m_maxGap = maxGap;
-        m_active = true;
+        m_firstAudioPending = true;
     }
 
     void clear()
     {
-        m_active = false;
+        m_firstAudioPending = false;
         m_generation = 0;
         m_target = std::chrono::microseconds { 0 };
         m_maxGap = std::chrono::microseconds { 0 };
@@ -40,12 +40,14 @@ public:
         Generation generation,
         std::chrono::microseconds firstAudioPts)
     {
-        if (!m_active || generation != m_generation)
+        if (!m_firstAudioPending || generation != m_generation)
             return {};
 
+        // Inspect the gap once. A tempo filter can consume input without writing
+        // any samples, so keep the target as this generation's clock floor.
+        m_firstAudioPending = false;
         const auto target = m_target;
         const auto maxGap = m_maxGap;
-        clear();
 
         const auto gap = firstAudioPts - target;
         if (gap <= std::chrono::microseconds::zero()) {
@@ -69,7 +71,7 @@ public:
 
     [[nodiscard]] bool activeFor(Generation generation) const
     {
-        return m_active && generation == m_generation;
+        return m_generation != 0 && generation == m_generation;
     }
 
     [[nodiscard]] std::chrono::microseconds target() const
@@ -78,7 +80,7 @@ public:
     }
 
 private:
-    bool m_active = false;
+    bool m_firstAudioPending = false;
     Generation m_generation = 0;
     std::chrono::microseconds m_target { 0 };
     std::chrono::microseconds m_maxGap { 0 };

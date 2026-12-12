@@ -1,4 +1,8 @@
 add_library(media_sdk_core STATIC
+    src/CpuVideoPicturePool.cpp
+    src/CpuVideoPicturePool.h
+    src/DecoderBufferPool.cpp
+    src/DecoderBufferPool.h
     src/DecodePerformance.cpp
     src/Demuxer.cpp
     src/FFmpegUtils.h
@@ -37,6 +41,44 @@ target_link_libraries(media_sdk_core PRIVATE
 )
 
 if(BUILD_TESTING)
+    add_executable(MediaSdkCoreDecoderBufferPoolTest
+        tests/tst_media_core_decoder_buffer_pool.cpp
+    )
+    target_compile_features(MediaSdkCoreDecoderBufferPoolTest PRIVATE cxx_std_20)
+    set_target_properties(MediaSdkCoreDecoderBufferPoolTest PROPERTIES
+        CXX_EXTENSIONS OFF
+        AUTOMOC OFF
+        AUTOUIC OFF
+        AUTORCC OFF
+    )
+    target_include_directories(MediaSdkCoreDecoderBufferPoolTest PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    )
+    target_link_libraries(MediaSdkCoreDecoderBufferPoolTest PRIVATE media_sdk_core FFmpeg::all)
+    add_test(NAME media_sdk_core_decoder_buffer_pool
+        COMMAND $<TARGET_FILE:MediaSdkCoreDecoderBufferPoolTest>
+    )
+
+    add_executable(MediaSdkCoreVideoPicturePoolTest
+        tests/tst_media_core_video_picture_pool.cpp
+    )
+    target_compile_features(MediaSdkCoreVideoPicturePoolTest PRIVATE cxx_std_20)
+    set_target_properties(MediaSdkCoreVideoPicturePoolTest PROPERTIES
+        CXX_EXTENSIONS OFF
+        AUTOMOC OFF
+        AUTOUIC OFF
+        AUTORCC OFF
+    )
+    target_include_directories(MediaSdkCoreVideoPicturePoolTest PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    )
+    target_link_libraries(MediaSdkCoreVideoPicturePoolTest PRIVATE media_sdk_core FFmpeg::all)
+    add_test(NAME media_sdk_core_video_picture_pool
+        COMMAND $<TARGET_FILE:MediaSdkCoreVideoPicturePoolTest>
+    )
+
     add_executable(MediaSdkCorePrimitivesTest
         tests/tst_media_core_primitives.cpp
     )
@@ -167,5 +209,16 @@ if(BUILD_TESTING)
     target_link_libraries(MediaSdkCoreSeekAudioTrimmerTest PRIVATE media_sdk_core)
     add_test(NAME media_sdk_core_seek_audio_trimmer
         COMMAND $<TARGET_FILE:MediaSdkCoreSeekAudioTrimmerTest>
+    )
+    pluginbased_enable_test_assertions(
+        MediaSdkCoreDecoderBufferPoolTest
+        MediaSdkCoreVideoPicturePoolTest
+        MediaSdkCorePrimitivesTest
+        MediaSdkCoreFrameContractTest
+        MediaSdkCoreFfmpegIntegrationTest
+        MediaSdkCoreVideoFrameProcessorTest
+        MediaSdkCorePlaybackWorkerTest
+        MediaSdkCoreSeekPrerollGateTest
+        MediaSdkCoreSeekAudioTrimmerTest
     )
 endif()

@@ -1,19 +1,15 @@
 #pragma once
 
-#include <QObject>
-#include <QUrl>
 #include "IAppPlugin.h"
 
-/**
- * @brief PlayPlugin —— 播放器界面插件（完全自包含）
- *
- * 真正的播放逻辑由插件内部的 PlayerEngine（QML 侧实例化）承担。
- *
- * 生命周期：
- *   宿主 PluginManager::loadAll() → 调用 initialize()
- *   宿主卸载 → 调用 shutdown()
- *   PlayerEngine 由 QML 引擎管理，生命周期独立于 PlayPlugin
- */
+#include <QObject>
+#include <QUrl>
+
+#include <memory>
+
+class PlayPluginSession;
+
+// 插件独占播放会话。页面只在激活期间绑定视频输出。
 class PlayPlugin : public QObject, public IAppPlugin
 {
     Q_OBJECT
@@ -34,10 +30,17 @@ public:
 
     // ── 生命周期 ──────────────────────────────────────────────────────────
     bool initialize() override;
-    void shutdown()                          override;
+    void shutdown() override;
 
     // ── QML UI ────────────────────────────────────────────────────────────
     bool hasQmlUI()        const override { return true; }
     QUrl qmlComponentUrl() const override;
     QStringList translationResourcePaths(const QString& languageName) const override;
+
+private:
+    enum class State { Idle, Initializing, Ready, Closing };
+    void finishShutdown();
+
+    State m_state = State::Idle;
+    std::unique_ptr<PlayPluginSession> m_session;
 };

@@ -49,6 +49,8 @@ struct RuntimeFramePushResult {
 };
 
 struct RuntimeDiagnostics {
+    double playbackRate = 1.0;
+    std::uint64_t playbackRateChangeCount = 0;
     std::uint64_t nativeDecoded = 0;
     std::uint64_t nativeAccepted = 0;
     std::uint64_t nativePresented = 0;
@@ -66,12 +68,31 @@ struct RuntimeDiagnostics {
     std::uint64_t audioBackpressureCount = 0;
     std::uint64_t audioQueueHighWatermark = 0;
     std::uint64_t audioWritten = 0;
+    std::uint64_t audioTempoInputSamples = 0;
+    std::uint64_t audioTempoOutputSamples = 0;
+    std::uint64_t audioTempoConfigureCount = 0;
+    std::uint64_t audioTempoResetCount = 0;
+    std::uint64_t audioTempoDrainCount = 0;
+    std::uint64_t audioTempoFailureCount = 0;
     std::uint64_t videoQueued = 0;
     std::uint64_t videoBackpressureCount = 0;
     std::uint64_t videoQueueHighWatermark = 0;
     std::uint64_t videoWaited = 0;
     std::uint64_t videoDroppedLate = 0;
     std::uint64_t videoPresented = 0;
+    std::uint64_t videoPicturePoolAcquireCount = 0;
+    std::uint64_t videoPicturePoolReuseCount = 0;
+    std::uint64_t videoPicturePoolAllocationCount = 0;
+    std::uint64_t videoPicturePoolTransientAllocationCount = 0;
+    std::uint64_t videoPicturePoolHighWatermark = 0;
+    std::uint64_t videoPicturePoolRetainedCount = 0;
+    std::uint64_t videoPicturePoolInFlightCount = 0;
+    std::uint64_t decoderBufferPoolCallbackCount = 0;
+    std::uint64_t decoderBufferPoolPooledFrameCount = 0;
+    std::uint64_t decoderBufferPoolFallbackCount = 0;
+    std::uint64_t decoderBufferPoolRebuildCount = 0;
+    std::uint64_t decoderBufferPoolPlaneAcquireCount = 0;
+    std::uint64_t decoderBufferPoolPlaneAllocationCount = 0;
     std::uint64_t eofAccepted = 0;
     std::uint64_t eofPresented = 0;
     std::uint64_t decodeFramePushWaitUs = 0;

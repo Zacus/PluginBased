@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 
+import argparse
 import json
 from pathlib import Path
 import subprocess
@@ -31,14 +32,15 @@ def run(command):
 
 
 def find_smoke_test_binary():
-    candidates = [
-        BUILD_DIR / "tools" / "plugin_generator" / "PluginGeneratorBackendSmokeTest",
-        BUILD_DIR / "tools" / "plugin_generator" / "Debug" / "PluginGeneratorBackendSmokeTest",
-        BUILD_DIR / "tools" / "plugin_generator" / "Release" / "PluginGeneratorBackendSmokeTest",
-    ]
-    for candidate in candidates:
-        if candidate.exists():
-            return candidate
+    name = "PluginGeneratorBackendSmokeTest"
+    if sys.platform == "win32":
+        name += ".exe"
+    # qt_standard_project_setup places Windows executables in the build root.
+    for directory in (BUILD_DIR / "tools" / "plugin_generator", BUILD_DIR):
+        for config in ("", "Debug", "Release"):
+            candidate = directory / config / name
+            if candidate.is_file():
+                return candidate
     raise AssertionError("PluginGeneratorBackendSmokeTest binary was not produced")
 
 
@@ -147,7 +149,11 @@ def test_host_supports_image_card_icons():
 
 
 def main():
-    test_backend_smoke_test_passes()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--source-only", action="store_true",
+                        help="Check sources only when CTest runs the backend smoke test separately")
+    if not parser.parse_args().source_only:
+        test_backend_smoke_test_passes()
     test_top_level_cmake_uses_plugin_manifest()
     test_visual_qml_exposes_plugin_type_choice()
     test_generated_qml_uses_component_theme()

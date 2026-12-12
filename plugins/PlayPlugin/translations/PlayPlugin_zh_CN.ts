@@ -96,8 +96,16 @@
         <translation>停止</translation>
     </message>
     <message>
+        <source>Forward 3 seconds</source>
+        <translation>快进 3 秒</translation>
+    </message>
+    <message>
         <source>Next</source>
         <translation>下一个</translation>
+    </message>
+    <message>
+        <source>Playback speed</source>
+        <translation>播放速度</translation>
     </message>
     <message>
         <source>Unmute</source>
@@ -114,6 +122,24 @@
     <message>
         <source>Show playlist</source>
         <translation>显示播放列表</translation>
+    </message>
+</context>
+<context>
+    <name>PlaybackPipeline</name>
+    <message>
+        <source>No video surface is attached</source>
+        <translation>视频输出尚未就绪</translation>
+    </message>
+    <message>
+        <source>No playback backend is available</source>
+        <translation>没有可用的播放后端</translation>
+    </message>
+</context>
+<context>
+    <name>PlayerEngine</name>
+    <message>
+        <source>Playback rate must be between 0.5x and 2.0x</source>
+        <translation>播放速度必须在 0.5x 到 2.0x 之间</translation>
     </message>
 </context>
 </TS>

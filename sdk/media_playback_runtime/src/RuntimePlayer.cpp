@@ -18,6 +18,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -265,6 +266,12 @@ struct RuntimePlayer::Impl {
             publishPlaybackClockTick();
         })
     {
+        // PlaybackSession disables the audio clock for media with no audio track.
+        // Such a timeline uses the video scheduler and never touches an audio device.
+        if (!config.audioClockEnabled) {
+            dependencies.audioOutput = nullptr;
+            dependencies.audioTempoProcessor = nullptr;
+        }
     }
 
     ~Impl()
@@ -276,45 +283,87 @@ struct RuntimePlayer::Impl {
 
     Result<void> open()
     {
-        if (!dependencies.audioOutput || !dependencies.videoPresenter)
-            return dependencyError("RuntimePlayer requires audio output and video presenter");
+        if (!dependencies.videoPresenter)
+            return dependencyError("RuntimePlayer requires a video presenter");
+        if (config.audioClockEnabled && !dependencies.audioOutput)
+            return dependencyError("RuntimePlayer requires audio output for the audio clock");
+        if (!isPlaybackRateSupported(config.playbackRate)) {
+            return Result<void>::failure({
+                .code = MediaErrorCode::InvalidArgument,
+                .message = "RuntimePlayer requires a playback rate between 0.5 and 2.0",
+                .detail = {},
+            });
+        }
+        if (tempoProcessingRequired() && !dependencies.audioTempoProcessor) {
+            return Result<void>::failure({
+                .code = MediaErrorCode::UnsupportedFormat,
+                .message = "RuntimePlayer requires an audio tempo processor for non-1x audio",
+                .detail = {},
+            });
+        }
 
         stop();
+        activePlaybackRate.store(config.playbackRate, std::memory_order_release);
 
-        auto audioOpen = dependencies.audioOutput->open(config.audioFormat);
-        if (!audioOpen.ok())
-            return audioOpen;
-        auto audioResume = dependencies.audioOutput->resume();
-        if (!audioResume.ok()) {
-            dependencies.audioOutput->close();
-            return audioResume;
+        bool tempoConfigured = false;
+        if (dependencies.audioTempoProcessor) {
+            dependencies.audioTempoProcessor->reset();
+            if (tempoProcessingRequired()) {
+                auto tempoResult = dependencies.audioTempoProcessor->configure(
+                    config.audioFormat,
+                    currentPlaybackRate());
+                if (!tempoResult.ok())
+                    return tempoResult;
+                tempoConfigured = true;
+            }
+        }
+
+        if (dependencies.audioOutput) {
+            auto audioOpen = dependencies.audioOutput->open(config.audioFormat);
+            if (!audioOpen.ok()) {
+                if (dependencies.audioTempoProcessor)
+                    dependencies.audioTempoProcessor->reset();
+                return audioOpen;
+            }
+            auto audioResume = dependencies.audioOutput->resume();
+            if (!audioResume.ok()) {
+                dependencies.audioOutput->close();
+                if (dependencies.audioTempoProcessor)
+                    dependencies.audioTempoProcessor->reset();
+                return audioResume;
+            }
         }
 
         {
             std::lock_guard lock(m_mutex);
             diagnostics = {};
+            diagnostics.playbackRate = currentPlaybackRate();
+            diagnostics.audioTempoConfigureCount = tempoConfigured ? 1 : 0;
             sessionId = ++lastSessionId;
             generation = 1;
+            tempoGeneration = tempoConfigured ? generation : 0;
             running = true;
+            playbackRequested = true;
             paused = false;
             fallbackPending = false;
-            pausedSeekPrerollPending = false;
-            pausedSeekPrerollReserved = false;
+            seekPreview = SeekPreview::None;
             audioEofSeen = false;
             videoEofSeen = false;
             eofNotificationSent = false;
+            audioProcessingFailedGeneration = 0;
             seekClockAnchor.clear();
 
             audioQueue.reset(sessionId, generation);
             videoQueue.reset(sessionId, generation);
-            scheduler.reset(generation);
+            scheduler.reset(generation, currentPlaybackRate());
             presentTracker.reset(sessionId, generation);
             presentTracker.setMaxPending(dependencies.videoPresenter->capabilities().maxPendingFrames);
             fallbackController.reset(sessionId, generation, config.outputPolicy);
         }
 
         dependencies.videoPresenter->setEvents(&owner);
-        audioThread = std::thread([this]() { audioLoop(); });
+        if (dependencies.audioOutput)
+            audioThread = std::thread([this]() { audioLoop(); });
         videoThread = std::thread([this]() { videoLoop(); });
         clockTicker.start();
         return Result<void>::success();
@@ -322,7 +371,7 @@ struct RuntimePlayer::Impl {
 
     RuntimeFramePushResult enqueueAudio(RuntimeAudioFrame frame)
     {
-        if (!isRunning())
+        if (!dependencies.audioOutput || !isRunning())
             return { .status = RuntimeFramePushStatus::Closed };
 
         const auto pushResult = audioQueue.push(std::move(frame));
@@ -381,7 +430,9 @@ struct RuntimePlayer::Impl {
         if (!isCurrent(eofSessionId, eofGeneration))
             return;
 
-        const auto audioResult = audioQueue.pushEndOfStream(eofSessionId, eofGeneration);
+        const auto audioResult = dependencies.audioOutput
+            ? audioQueue.pushEndOfStream(eofSessionId, eofGeneration)
+            : RuntimeFramePushResult { .status = RuntimeFramePushStatus::Accepted };
         const auto videoResult = videoQueue.pushEndOfStream(eofSessionId, eofGeneration);
         const auto audioAccepted = audioResult.status == RuntimeFramePushStatus::Accepted
             || audioResult.status == RuntimeFramePushStatus::Backpressured;
@@ -413,50 +464,76 @@ struct RuntimePlayer::Impl {
 
     void pause()
     {
-        bool shouldPause = false;
         {
             std::lock_guard lock(m_mutex);
-            if (!running || paused)
+            if (!running)
+                return;
+            playbackRequested = false;
+            if (paused)
                 return;
             paused = true;
             pauseSeekGapClockLocked();
-            shouldPause = true;
+            scheduler.pause();
         }
 
-        if (shouldPause)
+        if (dependencies.audioOutput)
             dependencies.audioOutput->pause();
         m_controlChanged.notify_all();
     }
 
     void resume()
     {
-        bool shouldResume = false;
+        RuntimeTimeline requested;
         {
             std::lock_guard lock(m_mutex);
-            if (!running || !paused || fallbackPending)
+            if (!running || audioProcessingFailedGeneration == generation)
                 return;
-            shouldResume = true;
+            playbackRequested = true;
+            requested = { sessionId, generation };
+        }
+        resumeAudioIfRequested(requested);
+    }
+
+    void resumeAudioIfRequested(RuntimeTimeline requested)
+    {
+        {
+            std::lock_guard lock(m_mutex);
+            if (!isCurrentLocked(requested.sessionId, requested.generation)
+                || !playbackRequested || !paused || fallbackPending
+                || resumingGeneration == generation)
+                return;
+            resumingGeneration = generation;
         }
 
-        if (shouldResume) {
-            auto resumeResult = dependencies.audioOutput->resume();
+        const auto result = dependencies.audioOutput
+            ? dependencies.audioOutput->resume() : Result<void>::success();
+        bool pauseOutput = false;
+        bool reportFailure = false;
+        {
             std::lock_guard lock(m_mutex);
-            if (resumeResult.ok()) {
-                if (running) {
-                    paused = false;
-                    pausedSeekPrerollPending = false;
-                    pausedSeekPrerollReserved = false;
-                    resumeSeekGapClockLocked();
-                }
+            if (!running || sessionId != requested.sessionId)
+                return;
+            const bool current = generation == requested.generation;
+            if (current)
+                resumingGeneration = 0;
+            if (!current || !playbackRequested) {
+                // A pause or seek may have overtaken the device call.
+                pauseOutput = result.ok() && paused;
+            } else if (result.ok()) {
+                paused = false;
+                resumeSeekGapClockLocked();
+                scheduler.resume();
             } else {
-                if (running) {
-                    paused = true;
-                    pauseSeekGapClockLocked();
-                }
+                playbackRequested = false;
+                reportFailure = true;
             }
         }
+        if (pauseOutput && dependencies.audioOutput)
+            dependencies.audioOutput->pause();
         m_controlChanged.notify_all();
         m_presentCapacityChanged.notify_all();
+        if (reportFailure)
+            reportRuntimeError(result.error());
     }
 
     void setAudioControls(RuntimeAudioControls controls)
@@ -468,7 +545,6 @@ struct RuntimePlayer::Impl {
 
     void completeSeek(SessionId completedSessionId, Generation completedGeneration)
     {
-        bool shouldResume = false;
         {
             std::lock_guard lock(m_mutex);
             if (!running ||
@@ -477,67 +553,127 @@ struct RuntimePlayer::Impl {
             }
 
             fallbackPending = false;
-            pausedSeekPrerollPending = false;
-            pausedSeekPrerollReserved = false;
-            scheduler.reset(completedGeneration);
-            shouldResume = true;
+            seekPreview = SeekPreview::AwaitingFrame;
         }
 
-        if (shouldResume) {
-            auto resumeResult = dependencies.audioOutput->resume();
-            std::lock_guard lock(m_mutex);
-            if (resumeResult.ok()) {
-                if (running && isCurrentLocked(completedSessionId, completedGeneration)) {
-                    paused = false;
-                    resumeSeekGapClockLocked();
-                }
-            } else {
-                if (running && isCurrentLocked(completedSessionId, completedGeneration)) {
-                    paused = true;
-                    pauseSeekGapClockLocked();
-                }
-            }
-        }
+        resumeAudioIfRequested({ completedSessionId, completedGeneration });
         m_controlChanged.notify_all();
     }
 
     void seek(std::chrono::microseconds position)
     {
-        SessionId activeSession = 0;
-        Generation nextGeneration = 0;
+        const auto result = beginTimelineDiscontinuity(position, std::nullopt);
+        if (!result.ok())
+            reportRuntimeError(result.error());
+    }
+
+    Result<void> setPlaybackRate(double playbackRate, std::chrono::microseconds position)
+    {
+        if (position < std::chrono::microseconds::zero()) {
+            return Result<void>::failure({
+                .code = MediaErrorCode::InvalidArgument,
+                .message = "RuntimePlayer requires a non-negative rate-change position",
+                .detail = {},
+            });
+        }
+        if (!isPlaybackRateSupported(playbackRate)) {
+            return Result<void>::failure({
+                .code = MediaErrorCode::InvalidArgument,
+                .message = "RuntimePlayer requires a playback rate between 0.5 and 2.0",
+                .detail = {},
+            });
+        }
+        if (config.audioClockEnabled
+            && !playbackRatesEqual(playbackRate, kDefaultPlaybackRate)
+            && !dependencies.audioTempoProcessor) {
+            return Result<void>::failure({
+                .code = MediaErrorCode::UnsupportedFormat,
+                .message = "RuntimePlayer requires an audio tempo processor for non-1x audio",
+                .detail = {},
+            });
+        }
+        if (playbackRatesEqual(playbackRate, currentPlaybackRate()))
+            return Result<void>::success();
+
         {
             std::lock_guard lock(m_mutex);
-            if (!running)
-                return;
+            if (!running) {
+                config.playbackRate = playbackRate;
+                activePlaybackRate.store(playbackRate, std::memory_order_release);
+                return Result<void>::success();
+            }
+        }
+        return beginTimelineDiscontinuity(position, playbackRate);
+    }
+
+    // Queue generations must change in the same commit as the runtime timeline.
+    // A previous fallback may still be returning from an unlocked device call.
+    void resetFrameQueuesLocked()
+    {
+        diagnostics.queueAbortCount += 2;
+        audioQueue.abort();
+        videoQueue.abort();
+        audioQueue.reset(sessionId, generation);
+        videoQueue.reset(sessionId, generation);
+    }
+
+    Result<void> beginTimelineDiscontinuity(
+        std::chrono::microseconds position,
+        std::optional<double> newPlaybackRate)
+    {
+        SessionId activeSession = 0;
+        Generation nextGeneration = 0;
+        const auto targetPlaybackRate = newPlaybackRate.value_or(currentPlaybackRate());
+        {
+            std::lock_guard lock(m_mutex);
+            if (!running) {
+                return Result<void>::failure({
+                    .code = MediaErrorCode::InternalStateError,
+                    .message = "RuntimePlayer is not open",
+                    .detail = {},
+                });
+            }
 
             activeSession = sessionId;
             nextGeneration = ++generation;
+            playbackRequested = !paused;
             fallbackPending = false;
-            pausedSeekPrerollPending = paused;
-            pausedSeekPrerollReserved = false;
+            // A pause may arrive after seek() but before the first video frame.
+            seekPreview = SeekPreview::AwaitingFrame;
             audioEofSeen = false;
             videoEofSeen = false;
             eofNotificationSent = false;
-            diagnostics.queueAbortCount += 2;
+            audioProcessingFailedGeneration = 0;
+            resetFrameQueuesLocked();
             presentTracker.clear();
             presentTracker.reset(activeSession, nextGeneration);
             presentTracker.setMaxPending(dependencies.videoPresenter->capabilities().maxPendingFrames);
-            scheduler.reset(nextGeneration);
+            scheduler.reset(nextGeneration, targetPlaybackRate);
+            if (paused)
+                scheduler.pause();
             fallbackController.reset(activeSession, nextGeneration, config.outputPolicy);
             seekClockAnchor.begin(nextGeneration, position, config.maxSeekAudioGapFill);
             seekGapClock = {};
+            if (newPlaybackRate.has_value()) {
+                config.playbackRate = targetPlaybackRate;
+                diagnostics.playbackRate = targetPlaybackRate;
+                ++diagnostics.playbackRateChangeCount;
+            }
         }
 
-        audioQueue.abort();
-        videoQueue.abort();
-        audioQueue.reset(activeSession, nextGeneration);
-        videoQueue.reset(activeSession, nextGeneration);
         // seek 期间保留上一帧，等目标侧新帧提交后自然替换，避免精确预滚或异常 EOF 阶段黑屏。
-        const auto flushResult = dependencies.audioOutput->flush();
-        if (!flushResult.ok())
-            reportRuntimeError(flushResult.error());
+        auto flushResult = Result<void>::success();
+        if (dependencies.audioOutput) {
+            // Supersede the old callback immediately, but wait for its device
+            // transition before accepting PCM on the new timeline.
+            std::lock_guard transitionLock(m_audioTransitionMutex);
+            flushResult = dependencies.audioOutput->flush();
+        }
+        if (newPlaybackRate.has_value())
+            activePlaybackRate.store(targetPlaybackRate, std::memory_order_release);
         m_controlChanged.notify_all();
         m_presentCapacityChanged.notify_all();
+        return flushResult;
     }
 
     void stop()
@@ -549,12 +685,14 @@ struct RuntimePlayer::Impl {
                 return;
 
             running = false;
+            playbackRequested = false;
+            resumingGeneration = 0;
             paused = false;
             fallbackPending = false;
-            pausedSeekPrerollPending = false;
-            pausedSeekPrerollReserved = false;
+            seekPreview = SeekPreview::None;
             seekClockAnchor.clear();
             seekGapClock = {};
+            audioProcessingFailedGeneration = 0;
             generation = 0;
             diagnostics.queueAbortCount += 2;
             shouldStop = true;
@@ -569,11 +707,19 @@ struct RuntimePlayer::Impl {
         m_presentCapacityChanged.notify_all();
         clockTicker.stop();
 
-        dependencies.audioOutput->pause();
-        (void)dependencies.audioOutput->flush();
+        if (dependencies.audioOutput) {
+            std::lock_guard transitionLock(m_audioTransitionMutex);
+            dependencies.audioOutput->pause();
+            (void)dependencies.audioOutput->flush();
+        }
         joinWorkers();
 
-        dependencies.audioOutput->close();
+        if (dependencies.audioTempoProcessor)
+            dependencies.audioTempoProcessor->reset();
+        tempoGeneration = 0;
+
+        if (dependencies.audioOutput)
+            dependencies.audioOutput->close();
         dependencies.videoPresenter->clear();
 
         std::lock_guard lock(m_mutex);
@@ -609,7 +755,7 @@ struct RuntimePlayer::Impl {
             active = running;
             activeGeneration = generation;
         }
-        if (!active || !dependencies.audioOutput)
+        if (!active)
             return {};
 
         return effectivePlaybackClock(activeGeneration);
@@ -619,6 +765,7 @@ struct RuntimePlayer::Impl {
     {
         bool failed = false;
         bool accepted = false;
+        RuntimeTimeline completedTimeline;
         PresentStatus failureStatus = completion.status;
         const auto completionDiagnostics = completion.diagnostics;
         {
@@ -626,6 +773,7 @@ struct RuntimePlayer::Impl {
             if (!running)
                 return;
 
+            completedTimeline = { sessionId, generation };
             const auto action = presentTracker.complete(sessionId, generation, std::move(completion));
             accepted = action == PresentCompletionAction::AcceptedSuccess
                 || action == PresentCompletionAction::AcceptedFailure;
@@ -637,11 +785,12 @@ struct RuntimePlayer::Impl {
         if (accepted)
             m_presentCapacityChanged.notify_all();
         if (failed)
-            handlePresentFailure(failureStatus);
+            handlePresentFailure(failureStatus, completedTimeline);
     }
 
     void audioLoop()
     {
+        lastAudioWriteGeneration = 0;
         while (true) {
             RuntimeAudioFrame queuedFrame;
             const auto pop = audioQueue.waitPop(queuedFrame);
@@ -653,20 +802,13 @@ struct RuntimePlayer::Impl {
             if (pop == RuntimeFrameQueue<RuntimeAudioFrame>::PopResult::Closed)
                 return;
             if (pop == RuntimeFrameQueue<RuntimeAudioFrame>::PopResult::EndOfStream) {
-                markEof(true, queuedFrame.sessionId, queuedFrame.generation);
+                handleAudioEndOfStream(queuedFrame.sessionId, queuedFrame.generation);
                 continue;
             }
             if (!isCurrent(queuedFrame.sessionId, queuedFrame.generation))
                 continue;
 
             const auto samples = queuedFrame.frame.samples();
-            const auto controls = currentAudioControls();
-            std::vector<std::byte> controlledSamples;
-            std::span<const std::byte> outputSamples = samples;
-            if (controls.muted || controls.volume != 1.0f) {
-                controlledSamples = applyAudioControls(samples, controls, config.audioFormat.sampleFormat);
-                outputSamples = controlledSamples;
-            }
             const auto framePts = queuedFrame.frame.pts();
             const auto frameGeneration = queuedFrame.generation;
             const auto gapDecision = takeSeekAudioGapDecision(
@@ -680,23 +822,281 @@ struct RuntimePlayer::Impl {
                 continue;
             }
 
-            const auto writeResult = dependencies.audioOutput->write({
-                .bytes = outputSamples,
+            if (!tempoProcessingRequired()) {
+                (void)writeAudioSamples(
+                    samples,
+                    framePts,
+                    queuedFrame.sessionId,
+                    frameGeneration,
+                    false);
+                continue;
+            }
+
+            auto prepareResult = prepareTempoProcessor(frameGeneration);
+            if (!prepareResult.ok()) {
+                handleAudioProcessingFailure(
+                    queuedFrame.sessionId,
+                    frameGeneration,
+                    prepareResult.error());
+                continue;
+            }
+
+            {
+                std::lock_guard lock(m_mutex);
+                diagnostics.audioTempoInputSamples += audioSampleFrames(samples);
+            }
+            auto processResult = dependencies.audioTempoProcessor->process({
+                .bytes = samples,
                 .pts = framePts,
                 .generation = frameGeneration,
+                .playbackRate = currentPlaybackRate(),
             });
-            if (writeResult.ok()) {
-                {
-                    std::lock_guard lock(m_mutex);
-                    if (seekGapClock.active
-                        && seekGapClock.sessionId == queuedFrame.sessionId
-                        && seekGapClock.generation == frameGeneration) {
-                        seekGapClock = {};
-                    }
-                    ++diagnostics.audioWritten;
-                }
+            if (!processResult.ok()) {
+                handleAudioProcessingFailure(
+                    queuedFrame.sessionId,
+                    frameGeneration,
+                    processResult.error());
+                continue;
+            }
+            (void)writeTempoOutput(
+                std::move(processResult.value()),
+                queuedFrame.sessionId,
+                frameGeneration);
+        }
+    }
+
+    bool tempoProcessingRequired() const
+    {
+        return config.audioClockEnabled
+            && !playbackRatesEqual(currentPlaybackRate(), kDefaultPlaybackRate);
+    }
+
+    double currentPlaybackRate() const
+    {
+        return activePlaybackRate.load(std::memory_order_acquire);
+    }
+
+    std::uint64_t audioSampleFrames(std::span<const std::byte> samples) const
+    {
+        const auto bytesPerFrame = bytesPerAudioSample(config.audioFormat.sampleFormat)
+            * static_cast<std::size_t>(std::max(config.audioFormat.channels, 0));
+        if (bytesPerFrame == 0)
+            return 0;
+        return static_cast<std::uint64_t>(samples.size() / bytesPerFrame);
+    }
+
+    Result<void> prepareTempoProcessor(Generation targetGeneration)
+    {
+        if (!tempoProcessingRequired())
+            return Result<void>::success();
+        if (!dependencies.audioTempoProcessor) {
+            return Result<void>::failure({
+                .code = MediaErrorCode::UnsupportedFormat,
+                .message = "Audio tempo processor is unavailable",
+                .detail = {},
+            });
+        }
+        if (tempoGeneration == targetGeneration)
+            return Result<void>::success();
+
+        dependencies.audioTempoProcessor->reset();
+        {
+            std::lock_guard lock(m_mutex);
+            ++diagnostics.audioTempoResetCount;
+        }
+        auto result = dependencies.audioTempoProcessor->configure(
+            config.audioFormat,
+            currentPlaybackRate());
+        if (result.ok()) {
+            tempoGeneration = targetGeneration;
+            std::lock_guard lock(m_mutex);
+            ++diagnostics.audioTempoConfigureCount;
+        }
+        return result;
+    }
+
+    bool writeTempoOutput(AudioTempoOutput output,
+                          SessionId checkedSessionId,
+                          Generation checkedGeneration)
+    {
+        for (const auto& buffer : output.buffers) {
+            if (!writeAudioSamples(
+                    buffer.bytes,
+                    buffer.pts,
+                    checkedSessionId,
+                    checkedGeneration,
+                    true)) {
+                return false;
             }
         }
+        return true;
+    }
+
+    bool writeAudioSamples(std::span<const std::byte> samples,
+                           std::chrono::microseconds pts,
+                           SessionId checkedSessionId,
+                           Generation checkedGeneration,
+                           bool tempoOutput)
+    {
+        if (!isCurrent(checkedSessionId, checkedGeneration))
+            return false;
+
+        const auto controls = currentAudioControls();
+        std::vector<std::byte> controlledSamples;
+        std::span<const std::byte> outputSamples = samples;
+        if (controls.muted || controls.volume != 1.0f) {
+            controlledSamples = applyAudioControls(
+                samples,
+                controls,
+                config.audioFormat.sampleFormat);
+            outputSamples = controlledSamples;
+        }
+
+        const auto writeResult = dependencies.audioOutput->write({
+            .bytes = outputSamples,
+            .pts = pts,
+            .generation = checkedGeneration,
+            .playbackRate = currentPlaybackRate(),
+        });
+        if (!writeResult.ok()) {
+            handleAudioProcessingFailure(checkedSessionId, checkedGeneration,
+                                         writeResult.error(), AudioFailure::Device);
+            return false;
+        }
+
+        if (!outputSamples.empty())
+            lastAudioWriteGeneration = checkedGeneration;
+        std::lock_guard lock(m_mutex);
+        if (!isCurrentLocked(checkedSessionId, checkedGeneration))
+            return false;
+        // Once audio resumes, discard the temporary video clock. It must not
+        // keep advancing behind the device clock and reappear at a later EOF.
+        if (config.audioClockEnabled && !outputSamples.empty()
+            && scheduler.clockSnapshot(checkedGeneration).valid) {
+            scheduler.reset(checkedGeneration, currentPlaybackRate());
+            if (paused)
+                scheduler.pause();
+        }
+        if (seekGapClock.active
+            && seekGapClock.sessionId == checkedSessionId
+            && seekGapClock.generation == checkedGeneration) {
+            seekGapClock = {};
+        }
+        ++diagnostics.audioWritten;
+        if (tempoOutput)
+            diagnostics.audioTempoOutputSamples += audioSampleFrames(outputSamples);
+        return true;
+    }
+
+    void handleAudioEndOfStream(SessionId checkedSessionId, Generation checkedGeneration)
+    {
+        if (!isCurrent(checkedSessionId, checkedGeneration))
+            return;
+
+        if (tempoProcessingRequired()) {
+            auto prepareResult = prepareTempoProcessor(checkedGeneration);
+            if (!prepareResult.ok()) {
+                handleAudioProcessingFailure(
+                    checkedSessionId,
+                    checkedGeneration,
+                    prepareResult.error());
+                return;
+            }
+
+            auto drainResult = dependencies.audioTempoProcessor->drain();
+            {
+                std::lock_guard lock(m_mutex);
+                ++diagnostics.audioTempoDrainCount;
+            }
+            if (!drainResult.ok()) {
+                handleAudioProcessingFailure(
+                    checkedSessionId,
+                    checkedGeneration,
+                    drainResult.error());
+                return;
+            }
+            if (!writeTempoOutput(
+                    std::move(drainResult.value()),
+                    checkedSessionId,
+                    checkedGeneration)) {
+                return;
+            }
+        }
+
+        if (waitForAudioOutputDrain(checkedSessionId, checkedGeneration))
+            markEof(true, checkedSessionId, checkedGeneration);
+    }
+
+    bool waitForAudioOutputDrain(SessionId checkedSessionId, Generation checkedGeneration)
+    {
+        while (isCurrent(checkedSessionId, checkedGeneration)) {
+            const auto snapshot = dependencies.audioOutput->clock();
+            // A closed output is distinct from an empty device queue. Ignore
+            // generation changes due to stop/seek in the failure handler.
+            if (!snapshot.valid && snapshot.generation == 0
+                && lastAudioWriteGeneration == checkedGeneration) {
+                handleAudioProcessingFailure(checkedSessionId, checkedGeneration, {
+                    .code = MediaErrorCode::InternalStateError,
+                    .message = "Audio device closed while draining queued samples",
+                    .detail = {},
+                }, AudioFailure::Device);
+                return false;
+            }
+            if (!snapshot.valid || snapshot.generation != checkedGeneration
+                || snapshot.queuedDuration <= std::chrono::microseconds::zero()) {
+                return true;
+            }
+
+            std::unique_lock lock(m_mutex);
+            if (!isCurrentLocked(checkedSessionId, checkedGeneration))
+                return false;
+            if (paused) {
+                m_controlChanged.wait(lock, [this, checkedSessionId, checkedGeneration]() {
+                    return !isCurrentLocked(checkedSessionId, checkedGeneration) || !paused;
+                });
+                continue;
+            }
+            m_controlChanged.wait_for(lock, std::chrono::milliseconds(2));
+        }
+        return false;
+    }
+
+    enum class AudioFailure { Tempo, Device };
+
+    void handleAudioProcessingFailure(SessionId checkedSessionId,
+                                      Generation checkedGeneration,
+                                      MediaError error,
+                                      AudioFailure source = AudioFailure::Tempo)
+    {
+        bool accepted = false;
+        {
+            std::lock_guard lock(m_mutex);
+            if (isCurrentLocked(checkedSessionId, checkedGeneration)) {
+                if (source == AudioFailure::Tempo)
+                    ++diagnostics.audioTempoFailureCount;
+                audioProcessingFailedGeneration = checkedGeneration;
+                seekPreview = SeekPreview::None;
+                playbackRequested = false;
+                paused = true;
+                pauseSeekGapClockLocked();
+                scheduler.pause();
+                accepted = true;
+            }
+        }
+        if (!accepted)
+            return;
+
+        dependencies.audioOutput->pause();
+        reportRuntimeError(std::move(error));
+        m_controlChanged.notify_all();
+        m_presentCapacityChanged.notify_all();
+
+        std::unique_lock lock(m_mutex);
+        m_controlChanged.wait(lock, [this, checkedSessionId, checkedGeneration]() {
+            return !running
+                || !isCurrentLocked(checkedSessionId, checkedGeneration)
+                || audioProcessingFailedGeneration != checkedGeneration;
+        });
     }
 
     SeekAudioGapDecision takeSeekAudioGapDecision(
@@ -728,6 +1128,7 @@ struct RuntimePlayer::Impl {
                 .basePosition = decision.target,
                 .targetAudioPts = decision.firstAudioPts,
                 .baseTime = SteadyClock::now(),
+                .playbackRate = currentPlaybackRate(),
             };
         }
         m_controlChanged.notify_all();
@@ -754,7 +1155,9 @@ struct RuntimePlayer::Impl {
                 return true;
 
             const auto waitTime = std::min<std::chrono::microseconds>(
-                seekGapClock.targetAudioPts - position,
+                playbackDurationForMediaDuration(
+                    seekGapClock.targetAudioPts - position,
+                    seekGapClock.playbackRate),
                 std::chrono::milliseconds(20));
             m_controlChanged.wait_for(lock, waitTime);
         }
@@ -762,18 +1165,25 @@ struct RuntimePlayer::Impl {
 
     bool writeSeekGapSilence(SessionId checkedSessionId, SeekAudioGapDecision decision)
     {
-        constexpr auto kSilenceChunkDuration = std::chrono::milliseconds(20);
+        constexpr auto kSilenceDeviceChunkDuration = std::chrono::milliseconds(20);
+        const auto playbackRate = currentPlaybackRate();
         auto remaining = decision.gap;
         auto chunkPts = decision.target;
+        const auto maxMediaChunkDuration = mediaDurationForPlaybackDuration(
+            kSilenceDeviceChunkDuration,
+            playbackRate);
 
         while (remaining > std::chrono::microseconds::zero()) {
             if (!waitUntilCanWriteSeekGapSilence(checkedSessionId, decision.generation))
                 return false;
 
-            const auto chunkDuration = std::min<std::chrono::microseconds>(
+            const auto mediaChunkDuration = std::min<std::chrono::microseconds>(
                 remaining,
-                kSilenceChunkDuration);
-            auto silence = makeSilenceBytes(config.audioFormat, chunkDuration);
+                maxMediaChunkDuration);
+            const auto deviceChunkDuration = playbackDurationForMediaDuration(
+                mediaChunkDuration,
+                playbackRate);
+            auto silence = makeSilenceBytes(config.audioFormat, deviceChunkDuration);
             if (!silence.ok()) {
                 reportRuntimeError(silence.error());
                 return true;
@@ -787,15 +1197,17 @@ struct RuntimePlayer::Impl {
                 .bytes = silence.value(),
                 .pts = chunkPts,
                 .generation = decision.generation,
+                .playbackRate = playbackRate,
             });
             if (!writeResult.ok()) {
-                if (isCurrent(checkedSessionId, decision.generation))
-                    reportRuntimeError(writeResult.error());
+                handleAudioProcessingFailure(checkedSessionId, decision.generation,
+                                             writeResult.error(), AudioFailure::Device);
                 return false;
             }
+            lastAudioWriteGeneration = decision.generation;
 
-            remaining -= chunkDuration;
-            chunkPts += chunkDuration;
+            remaining -= mediaChunkDuration;
+            chunkPts += mediaChunkDuration;
         }
         return true;
     }
@@ -854,25 +1266,30 @@ struct RuntimePlayer::Impl {
 
     ClockSnapshot effectivePlaybackClock(Generation activeGeneration) const
     {
+        if (!config.audioClockEnabled) {
+            std::lock_guard lock(m_mutex);
+            if (!running || generation != activeGeneration)
+                return {};
+            return scheduler.clockSnapshot(activeGeneration);
+        }
+
         const auto snapshot = audioClockSnapshotForGeneration(activeGeneration);
 
-        ClockSnapshot result;
-        bool seekGapActive = false;
-        bool seekAnchorActive = false;
-        {
-            std::lock_guard lock(m_mutex);
-            seekGapActive = seekGapClock.active && seekGapClock.generation == activeGeneration;
-            seekAnchorActive = config.audioClockEnabled && seekClockAnchor.activeFor(activeGeneration);
-            // 时钟优先级：大 gap 自驱动时钟 > 首音频前 seek target 锚点 > 底层音频时钟。
-            if (!running)
-                result = snapshot;
-            else if (seekGapActive)
-                result = seekGapPlaybackClockLocked(activeGeneration, snapshot);
-            else if (seekAnchorActive)
-                result = seekAnchorPlaybackClockLocked(activeGeneration, snapshot);
-            else
-                result = snapshot;
+        std::lock_guard lock(m_mutex);
+        if (!running || generation != activeGeneration)
+            return {};
+        // 大 gap 由自驱动时钟推进。设备时钟追上定位目标后直接使用设备读数。
+        auto result = snapshot;
+        if (seekGapClock.active && seekGapClock.generation == activeGeneration)
+            result = seekGapPlaybackClockLocked(activeGeneration, snapshot);
+        else if (seekClockAnchor.activeFor(activeGeneration))
+            result = seekAnchorPlaybackClockLocked(activeGeneration, snapshot);
+        if (audioEofSeen || (result.queuedDuration.count() == 0 && !seekGapClock.active)) {
+            const auto video = scheduler.clockSnapshot(activeGeneration);
+            if (video.valid && (!result.valid || video.position > result.position))
+                result = video;
         }
+        result.paused = paused;
         return result;
     }
 
@@ -885,7 +1302,10 @@ struct RuntimePlayer::Impl {
             return seekGapClock.basePosition;
         const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
             now - seekGapClock.baseTime);
-        return std::min(seekGapClock.targetAudioPts, seekGapClock.basePosition + elapsed);
+        return std::min(
+            seekGapClock.targetAudioPts,
+            seekGapClock.basePosition
+                + mediaDurationForPlaybackDuration(elapsed, seekGapClock.playbackRate));
     }
 
     void pauseSeekGapClockLocked()
@@ -935,26 +1355,21 @@ struct RuntimePlayer::Impl {
 
     void processVideoFrame(RuntimeVideoFrame queuedFrame)
     {
-        if (!isCurrent(queuedFrame.sessionId, queuedFrame.generation))
-            return;
-        const bool pausedPreroll = isPausedSeekPreroll(queuedFrame.sessionId, queuedFrame.generation);
-        if (!pausedPreroll && !waitUntilUnpaused(queuedFrame.sessionId, queuedFrame.generation))
-            return;
-
+        ClockSnapshot lastWait;
         while (true) {
+            if (!waitForVideoPlayback(queuedFrame.sessionId, queuedFrame.generation))
+                return;
             auto clock = config.audioClockEnabled
                 ? effectivePlaybackClock(queuedFrame.generation)
                 : ClockSnapshot {};
-            const auto decision = pausedPreroll
-                ? VideoScheduleDecision {
-                    .action = VideoScheduleAction::Render,
-                    .lateness = std::chrono::microseconds { 0 },
-                    .waitTime = std::chrono::microseconds { 0 },
-                }
-                : decideFrame(queuedFrame.frame.pts(), clock, queuedFrame.generation);
+            const bool clockStalled = lastWait.valid && clock.valid && lastWait.position == clock.position;
+            const auto decision = decideFrame(queuedFrame, clock, clockStalled);
             if (decision.action == VideoScheduleAction::Drop) {
                 std::lock_guard lock(m_mutex);
-                ++diagnostics.videoDroppedLate;
+                if (isCurrentLocked(queuedFrame.sessionId, queuedFrame.generation)) {
+                    seekPreview = SeekPreview::None;
+                    ++diagnostics.videoDroppedLate;
+                }
                 return;
             }
 
@@ -963,6 +1378,7 @@ struct RuntimePlayer::Impl {
                     std::lock_guard lock(m_mutex);
                     ++diagnostics.videoWaited;
                 }
+                lastWait = clock;
                 if (!waitForFrameTime(decision.waitTime, queuedFrame.sessionId, queuedFrame.generation))
                     return;
                 continue;
@@ -984,7 +1400,7 @@ struct RuntimePlayer::Impl {
             const bool presentedNativeFrame = queuedFrame.frame.pixelFormat() == PixelFormat::Native;
             const auto result = dependencies.videoPresenter->present(std::move(queuedFrame.frame), timing);
             if (isFailureStatus(result.status)) {
-                handlePresentFailure(result.status);
+                handlePresentFailure(result.status, { frameSessionId, frameGeneration });
                 return;
             }
 
@@ -1020,34 +1436,49 @@ struct RuntimePlayer::Impl {
                         ++diagnostics.nativePresented;
                     else
                         ++diagnostics.cpuPresented;
-                    if (pausedPreroll)
-                        completePausedSeekPrerollLocked(frameSessionId, frameGeneration);
+                    seekPreview = SeekPreview::None;
                 }
             }
-            if (trackFailed)
-                handlePresentFailure(PresentStatus::Failed);
-            if (earlyFailure)
-                handlePresentFailure(earlyFailureStatus);
+            if (trackFailed || earlyFailure)
+                handlePresentFailure(earlyFailureStatus, { frameSessionId, frameGeneration });
             return;
         }
     }
 
-    VideoScheduleDecision decideFrame(
-        std::chrono::microseconds pts,
-        ClockSnapshot clock,
-        Generation frameGeneration)
+    VideoScheduleDecision decideFrame(const RuntimeVideoFrame& frame, ClockSnapshot& clock, bool clockStalled)
     {
         std::lock_guard lock(m_mutex);
-        return scheduler.decide(pts, clock, frameGeneration);
+        if (!isCurrentLocked(frame.sessionId, frame.generation))
+            return { .action = VideoScheduleAction::Drop };
+        // For video-only playback the preview itself anchors the paused clock.
+        if (config.audioClockEnabled && seekPreview == SeekPreview::Reserved) {
+            // Core only delivers a pre-target frame for the EOF fallback. At
+            // low frame rates it can be older than the normal late-drop limit.
+            if (paused || frame.frame.pts() < seekClockAnchor.target())
+                return { .action = VideoScheduleAction::Render };
+        }
+        // A blocked decoder cannot supply more audio or EOF. Only switch to
+        // video pacing after the device drains or a full wait without progress.
+        const bool decoderBlocked = clockStalled && !paused && !seekGapClock.active
+            && clock.queuedDuration.count() == 0 && videoQueue.hasBlockedWriter()
+            && audioQueue.size() == 0;
+        if ((audioEofSeen || decoderBlocked) && clock.valid && frame.frame.pts() > clock.position)
+            clock = {};
+        return scheduler.decide(frame.frame.pts(), clock, frame.generation);
     }
 
-    bool waitUntilUnpaused(SessionId checkedSessionId, Generation checkedGeneration)
+    bool canPresentVideoLocked() const
+    {
+        return !paused || seekPreview == SeekPreview::Reserved;
+    }
+
+    bool waitForVideoPlayback(SessionId checkedSessionId, Generation checkedGeneration)
     {
         std::unique_lock lock(m_mutex);
         m_controlChanged.wait(lock, [this, checkedSessionId, checkedGeneration]() {
-            return !running || !isCurrentLocked(checkedSessionId, checkedGeneration) || !paused;
+            return !isCurrentLocked(checkedSessionId, checkedGeneration) || canPresentVideoLocked();
         });
-        return running && isCurrentLocked(checkedSessionId, checkedGeneration);
+        return isCurrentLocked(checkedSessionId, checkedGeneration);
     }
 
     bool waitForFrameTime(
@@ -1059,33 +1490,18 @@ struct RuntimePlayer::Impl {
         m_controlChanged.wait_for(lock, waitTime, [this, checkedSessionId, checkedGeneration]() {
             return !running || !isCurrentLocked(checkedSessionId, checkedGeneration) || paused;
         });
-        while (running && paused && isCurrentLocked(checkedSessionId, checkedGeneration))
-            m_controlChanged.wait(lock);
         return running && isCurrentLocked(checkedSessionId, checkedGeneration);
     }
 
     bool waitForPresentCapacity(SessionId checkedSessionId, Generation checkedGeneration)
     {
         std::unique_lock lock(m_mutex);
-        while (running
-            && isCurrentLocked(checkedSessionId, checkedGeneration)
-            && !presentTracker.hasCapacity()) {
-            m_presentCapacityChanged.wait(lock, [this, checkedSessionId, checkedGeneration]() {
-                    return !running
-                        || !isCurrentLocked(checkedSessionId, checkedGeneration)
-                        || presentTracker.hasCapacity();
-                });
-        }
-        return running && isCurrentLocked(checkedSessionId, checkedGeneration);
-    }
-
-    bool isPausedSeekPreroll(SessionId checkedSessionId, Generation checkedGeneration) const
-    {
-        std::lock_guard lock(m_mutex);
-        return running
-            && isCurrentLocked(checkedSessionId, checkedGeneration)
-            && paused
-            && pausedSeekPrerollPending;
+        // A pause may overtake a frame waiting for a previous presentation.
+        m_presentCapacityChanged.wait(lock, [this, checkedSessionId, checkedGeneration]() {
+            return !isCurrentLocked(checkedSessionId, checkedGeneration)
+                || (canPresentVideoLocked() && presentTracker.hasCapacity());
+        });
+        return isCurrentLocked(checkedSessionId, checkedGeneration);
     }
 
     void markEof(bool audio, SessionId checkedSessionId, Generation checkedGeneration)
@@ -1101,7 +1517,8 @@ struct RuntimePlayer::Impl {
             else
                 videoEofSeen = true;
 
-            if (audioEofSeen && videoEofSeen && !eofNotificationSent) {
+            if ((!dependencies.audioOutput || audioEofSeen) && videoEofSeen && !eofNotificationSent) {
+                scheduler.pause();
                 ++diagnostics.eofPresented;
                 completed = true;
                 eofNotificationSent = true;
@@ -1125,16 +1542,21 @@ struct RuntimePlayer::Impl {
         diagnostics.cpuMemcpy += presentDiagnostics.cpuMemcpy;
     }
 
-    void handlePresentFailure(PresentStatus reason)
+    void handlePresentFailure(PresentStatus reason, RuntimeTimeline failedTimeline)
     {
         const auto clock = snapshotClock();
         FallbackTransition transition;
         SessionId activeSession = 0;
         RuntimeFallbackAction fallbackAction;
         bool requestCpuDecode = false;
+        // Reserve the device transition before publishing a new generation.
+        // Never wait for this lock while holding m_mutex or call events under it.
+        std::unique_lock transitionLock(m_audioTransitionMutex);
         {
             std::lock_guard lock(m_mutex);
-            if (!running)
+            // A seek can overtake present() or its asynchronous completion.
+            if (!isCurrentLocked(failedTimeline.sessionId, failedTimeline.generation)
+                || audioProcessingFailedGeneration == generation)
                 return;
 
             transition = fallbackController.beginFallback({
@@ -1155,14 +1577,16 @@ struct RuntimePlayer::Impl {
             audioEofSeen = false;
             videoEofSeen = false;
             eofNotificationSent = false;
-            seekClockAnchor.clear();
+            audioProcessingFailedGeneration = 0;
+            seekClockAnchor.begin(generation, clock.position, config.maxSeekAudioGapFill);
             seekGapClock = {};
             presentTracker.clear();
             presentTracker.reset(activeSession, generation);
             presentTracker.setMaxPending(dependencies.videoPresenter->capabilities().maxPendingFrames);
-            scheduler.reset(generation);
+            scheduler.reset(generation, currentPlaybackRate());
+            scheduler.pause();
             if (transition.abortQueues)
-                diagnostics.queueAbortCount += 2;
+                resetFrameQueuesLocked();
             requestCpuDecode = transition.requestCpuDecode;
             fallbackAction = {
                 .sessionId = activeSession,
@@ -1173,22 +1597,18 @@ struct RuntimePlayer::Impl {
             };
         }
 
-        if (transition.pauseAudio)
+        if (transition.pauseAudio && dependencies.audioOutput)
             dependencies.audioOutput->pause();
-        if (transition.flushAudio) {
-            const auto flushResult = dependencies.audioOutput->flush();
-            if (!flushResult.ok())
-                reportRuntimeError(flushResult.error());
-        }
-        if (transition.abortQueues) {
-            audioQueue.abort();
-            videoQueue.abort();
-            audioQueue.reset(activeSession, transition.newGeneration);
-            videoQueue.reset(activeSession, transition.newGeneration);
-        }
+        const auto flushResult = transition.flushAudio && dependencies.audioOutput
+            ? dependencies.audioOutput->flush() : Result<void>::success();
+        transitionLock.unlock();
+        if (!flushResult.ok() && isCurrent(activeSession, transition.newGeneration))
+            reportRuntimeError(flushResult.error());
+        if (!isCurrent(activeSession, transition.newGeneration))
+            return;
         if (transition.clearPresenter)
             dependencies.videoPresenter->clear();
-        if (requestCpuDecode && dependencies.events)
+        if (requestCpuDecode && dependencies.events && isCurrent(activeSession, transition.newGeneration))
             dependencies.events->onFallbackToCpuRequested(fallbackAction);
         m_controlChanged.notify_all();
         m_presentCapacityChanged.notify_all();
@@ -1198,7 +1618,7 @@ struct RuntimePlayer::Impl {
     {
         if (!isFailureStatus(reason))
             return;
-        handlePresentFailure(reason);
+        handlePresentFailure(reason, snapshotTimeline());
     }
 
     void reportRuntimeError(MediaError error) const
@@ -1222,20 +1642,11 @@ struct RuntimePlayer::Impl {
             return RuntimeFramePushStatus::RejectedGeneration;
         if (fallbackPending)
             return RuntimeFramePushStatus::Closed;
-        if (paused) {
-            if (!pausedSeekPrerollPending || pausedSeekPrerollReserved)
-                return RuntimeFramePushStatus::Cancelled;
-            pausedSeekPrerollReserved = true;
-        }
+        if (paused && seekPreview != SeekPreview::AwaitingFrame)
+            return RuntimeFramePushStatus::Cancelled;
+        if (seekPreview == SeekPreview::AwaitingFrame)
+            seekPreview = SeekPreview::Reserved;
         return RuntimeFramePushStatus::Accepted;
-    }
-
-    void completePausedSeekPrerollLocked(SessionId checkedSessionId, Generation checkedGeneration)
-    {
-        if (!isCurrentLocked(checkedSessionId, checkedGeneration))
-            return;
-        pausedSeekPrerollPending = false;
-        pausedSeekPrerollReserved = false;
     }
 
     bool isCurrent(SessionId checkedSessionId, Generation checkedGeneration) const
@@ -1263,9 +1674,7 @@ struct RuntimePlayer::Impl {
         Generation activeGeneration = 0;
         {
             std::lock_guard lock(m_mutex);
-            // 无音频媒体不能复用 audioOutput 时钟发布 position tick；
-            // video-only 需要独立的单调媒体时钟，避免把占位音频快照暴露给上层。
-            if (!running || paused || generation == 0 || !config.audioClockEnabled)
+            if (!running || paused || eofNotificationSent || generation == 0)
                 return;
             activeSessionId = sessionId;
             activeGeneration = generation;
@@ -1277,7 +1686,7 @@ struct RuntimePlayer::Impl {
 
         {
             std::lock_guard lock(m_mutex);
-            if (!isCurrentLocked(activeSessionId, activeGeneration) || paused)
+            if (!isCurrentLocked(activeSessionId, activeGeneration) || paused || eofNotificationSent)
                 return;
         }
 
@@ -1309,11 +1718,14 @@ struct RuntimePlayer::Impl {
         std::chrono::microseconds basePosition { 0 };
         std::chrono::microseconds targetAudioPts { 0 };
         SteadyClock::time_point baseTime {};
+        double playbackRate = kDefaultPlaybackRate;
     };
     SeekGapClock seekGapClock;
     std::atomic<float> audioVolume { sanitizeAudioControls(config.audioControls).volume };
     std::atomic_bool audioMuted { sanitizeAudioControls(config.audioControls).muted };
+    std::atomic<double> activePlaybackRate { config.playbackRate };
     mutable std::mutex m_mutex;
+    std::mutex m_audioTransitionMutex;
     std::condition_variable m_controlChanged;
     std::condition_variable m_presentCapacityChanged;
     std::thread audioThread;
@@ -1322,11 +1734,18 @@ struct RuntimePlayer::Impl {
     SessionId lastSessionId = 0;
     SessionId sessionId = 0;
     Generation generation = 0;
+    Generation tempoGeneration = 0;
+    Generation lastAudioWriteGeneration = 0; // Audio thread only.
+    Generation audioProcessingFailedGeneration = 0;
+    Generation resumingGeneration = 0;
     bool running = false;
+    // Fallback temporarily pauses the output without changing playback intent.
+    bool playbackRequested = false;
     bool paused = false;
     bool fallbackPending = false;
-    bool pausedSeekPrerollPending = false;
-    bool pausedSeekPrerollReserved = false;
+    // Under m_mutex, only the first video frame of a seek may render while paused.
+    enum class SeekPreview { None, AwaitingFrame, Reserved };
+    SeekPreview seekPreview = SeekPreview::None;
     bool audioEofSeen = false;
     bool videoEofSeen = false;
     bool eofNotificationSent = false;
@@ -1377,6 +1796,18 @@ void RuntimePlayer::setAudioControls(RuntimeAudioControls controls)
 void RuntimePlayer::seek(std::chrono::microseconds position)
 {
     m_impl->seek(position);
+}
+
+Result<void> RuntimePlayer::setPlaybackRate(
+    double playbackRate,
+    std::chrono::microseconds position)
+{
+    return m_impl->setPlaybackRate(playbackRate, position);
+}
+
+double RuntimePlayer::playbackRate() const
+{
+    return m_impl->currentPlaybackRate();
 }
 
 void RuntimePlayer::completeSeek(SessionId sessionId, Generation generation)

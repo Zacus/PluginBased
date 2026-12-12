@@ -1,17 +1,38 @@
-cmake_minimum_required(VERSION 3.21)
-project(PluginBased VERSION 1.0.0 LANGUAGES CXX)
+cmake_minimum_required(VERSION 3.24)
+project(PluginBased VERSION 1.1.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_AUTOMOC ON)
 set(CMAKE_AUTORCC ON)
 
-find_package(Qt6 REQUIRED COMPONENTS Core Gui GuiPrivate Quick QuickControls2 Multimedia ShaderTools Test LinguistTools)
-qt_standard_project_setup()
+if(MSVC)
+    add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/utf-8>)
+endif()
+
+option(PLUGINBASED_OFFICIAL_BUILD "Require clean, matching tagged source" OFF)
+set(PLUGINBASED_EXPECTED_TAG "" CACHE STRING "Expected vMAJOR.MINOR.PATCH release tag")
+
+find_package(Qt6 6.8.3 EXACT REQUIRED COMPONENTS Core Gui Quick QuickControls2 Multimedia ShaderTools Test LinguistTools)
+qt_standard_project_setup(REQUIRES 6.8)
 
 find_package(spdlog REQUIRED)   # 可来自 vcpkg、conan 或系统安装
 
 include(CTest)
+
+if(BUILD_TESTING)
+    add_library(PluginBasedTestConfig INTERFACE)
+    target_compile_options(PluginBasedTestConfig INTERFACE
+        $<$<CXX_COMPILER_ID:MSVC>:/UNDEBUG>
+        $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-UNDEBUG>
+    )
+
+    function(pluginbased_enable_test_assertions)
+        foreach(_test_target ${ARGN})
+            target_link_libraries(${_test_target} PRIVATE PluginBasedTestConfig)
+        endforeach()
+    endfunction()
+endif()
 
 # ── FFmpeg（通过 vcpkg + pkg-config）─────────────────────────────────────────
 # 安装：vcpkg install ffmpeg[avcodec,avformat,avutil,swresample,swscale] pkgconf
@@ -23,6 +44,7 @@ find_package(PkgConfig REQUIRED)
 
 pkg_check_modules(AVFORMAT   REQUIRED IMPORTED_TARGET libavformat)
 pkg_check_modules(AVCODEC    REQUIRED IMPORTED_TARGET libavcodec)
+pkg_check_modules(AVFILTER   REQUIRED IMPORTED_TARGET libavfilter)
 pkg_check_modules(AVUTIL     REQUIRED IMPORTED_TARGET libavutil)
 pkg_check_modules(SWSCALE    REQUIRED IMPORTED_TARGET libswscale)
 pkg_check_modules(SWRESAMPLE REQUIRED IMPORTED_TARGET libswresample)
@@ -35,6 +57,7 @@ if(APPLE)
     foreach(_ffmpeg_target
             PkgConfig::AVFORMAT
             PkgConfig::AVCODEC
+            PkgConfig::AVFILTER
             PkgConfig::AVUTIL
             PkgConfig::SWSCALE
             PkgConfig::SWRESAMPLE)
@@ -51,6 +74,12 @@ target_link_libraries(FFmpeg::all INTERFACE
     PkgConfig::AVUTIL
     PkgConfig::SWSCALE
     PkgConfig::SWRESAMPLE
+)
+
+add_library(FFmpeg::avfilter INTERFACE IMPORTED)
+target_link_libraries(FFmpeg::avfilter INTERFACE
+    PkgConfig::AVFILTER
+    PkgConfig::AVUTIL
 )
 
 message(STATUS "FFmpeg avformat : ${AVFORMAT_VERSION}")
@@ -95,28 +124,48 @@ add_subdirectory(plugin)
 add_subdirectory(core)
 add_subdirectory(sdk/media_core)
 add_subdirectory(sdk/media_playback_runtime)
+add_subdirectory(sdk/media_audio_ffmpeg)
 add_subdirectory(sdk/media_playback_session)
+# PlayPlugin links these static libraries into a loadable module.
+set_target_properties(
+    media_sdk_core media_sdk_playback_runtime media_sdk_audio_ffmpeg media_sdk_playback_session
+    PROPERTIES POSITION_INDEPENDENT_CODE ON
+)
+add_subdirectory(tools/video_benchmark)
 if(APPLE)
     add_subdirectory(sdk/media_platform_audio_macos)
 endif()
 
 # ── UI 组件库：独立仓库，通过 FetchContent 引入 ───────────────
-# 生产环境替换 SOURCE_DIR 为 GIT_REPOSITORY + GIT_TAG：
-#   FetchContent_Declare(
-#       QtQuickComponents
-#       GIT_REPOSITORY https://github.com/yourname/QtQuickComponents.git
-#       GIT_TAG        v1.0.0
-#   )
 # 告知组件库把 qmldir 和插件输出到本项目的构建目录，
 # 确保运行时 QML 引擎能通过 QML_IMPORT_PATH 找到它们。
 set(QTC_QML_OUTPUT_BASE "${CMAKE_BINARY_DIR}" CACHE PATH "" FORCE)
 include(FetchContent)
+if(MSVC)
+    set_target_properties(PluginBasedLogger PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
+    get_target_property(_qt_core_type Qt6::Core TYPE)
+    if(_qt_core_type STREQUAL "SHARED_LIBRARY")
+        # Populate only. Build the DLLs from a copy with explicit API exports.
+        set(_qtc_fetch_only SOURCE_SUBDIR pluginbased-fetch-only)
+    endif()
+endif()
 FetchContent_Declare(
     QtQuickComponents
-    SOURCE_DIR "${CMAKE_SOURCE_DIR}/../QtQuickComponents"
+    GIT_REPOSITORY https://github.com/Zacus/QtQuickComponents.git
+    GIT_TAG e91f737666f9cfc8472a40de01f660a0bd8019fb
+    ${_qtc_fetch_only}
 )
+# The host owns the Qt version/policy baseline. Prevent the embedded project
+# from replacing it with qt_standard_project_setup()'s version-agnostic default.
+set(QT_NO_STANDARD_PROJECT_SETUP ON)
 FetchContent_MakeAvailable(QtQuickComponents)
-FetchContent_GetProperties(QtQuickComponents SOURCE_DIR PLUGINBASED_QTC_SOURCE_DIR)
+FetchContent_GetProperties(QtQuickComponents
+    SOURCE_DIR PLUGINBASED_QTC_SOURCE_DIR BINARY_DIR _qtc_binary_dir)
+if(_qtc_fetch_only)
+    include(cmake/QtQuickComponentsMsvc.cmake)
+    pluginbased_add_qtc_dll("${PLUGINBASED_QTC_SOURCE_DIR}" "${_qtc_binary_dir}")
+endif()
+unset(QT_NO_STANDARD_PROJECT_SETUP)
 
 set(PLUGINBASED_THEME_SOURCE_DIR "${PLUGINBASED_QTC_SOURCE_DIR}/themes")
 set(PLUGINBASED_THEME_OUTPUT_DIR "${CMAKE_BINARY_DIR}/themes")
@@ -125,13 +174,10 @@ if(NOT IS_DIRECTORY "${PLUGINBASED_THEME_SOURCE_DIR}")
 endif()
 
 file(MAKE_DIRECTORY "${PLUGINBASED_THEME_OUTPUT_DIR}")
-add_custom_target(PluginBased_copy_themes ALL
-    COMMAND ${CMAKE_COMMAND} -E make_directory "${PLUGINBASED_THEME_OUTPUT_DIR}"
-    COMMAND ${CMAKE_COMMAND} -E copy_directory
-            "${PLUGINBASED_THEME_SOURCE_DIR}"
-            "${PLUGINBASED_THEME_OUTPUT_DIR}"
-    COMMENT "Copying PluginBased runtime theme JSON files"
-)
+# QtQuickComponents already copies the same JSON files into this directory.
+# Keep the host target without letting two parallel commands overwrite them.
+add_custom_target(PluginBased_copy_themes ALL)
+add_dependencies(PluginBased_copy_themes QtQuickComponents_copy_themes)
 install(DIRECTORY "${PLUGINBASED_THEME_OUTPUT_DIR}/"
     DESTINATION "themes"
     FILES_MATCHING PATTERN "*.json"
@@ -225,6 +271,10 @@ if(BUILD_TESTING)
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tests/media_sdk_core_architecture_checks.py"
         WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
     )
+    add_test(NAME video_benchmark_tool_checks
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tests/video_benchmark_tool_checks.py"
+        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+    )
     add_test(NAME media_sdk_playback_runtime_architecture_checks
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tests/media_sdk_playback_runtime_architecture_checks.py"
         WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
@@ -238,7 +288,7 @@ if(BUILD_TESTING)
         WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
     )
     add_test(NAME plugin_generator_checks
-        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tests/plugin_generator_checks.py"
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tests/plugin_generator_checks.py" --source-only
         WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
     )
     add_test(NAME host_plugin_generator_decoupling_checks
@@ -253,6 +303,47 @@ if(BUILD_TESTING)
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tests/i18n_architecture_checks.py"
         WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
     )
+    add_test(NAME deploy_packaging_checks
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tests/deploy_packaging_checks.py"
+        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+    )
+    add_test(NAME build_info_generation_checks
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tests/build_info_generation_checks.py"
+        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+    )
+    add_executable(BuildInfoTest
+        tests/tst_build_info.cpp
+    )
+    target_compile_definitions(BuildInfoTest PRIVATE
+        PLUGINBASED_TEST_VERSION="${PROJECT_VERSION}"
+    )
+    target_link_libraries(BuildInfoTest PRIVATE
+        Qt6::Core
+        Qt6::Test
+        PluginBasedBuildInfo
+    )
+    add_test(NAME build_info
+        COMMAND $<TARGET_FILE:BuildInfoTest>
+        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+    )
+    pluginbased_enable_test_assertions(BuildInfoTest)
+    add_test(NAME build_info_cli
+        COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_SOURCE_DIR}/tests/build_info_cli_checks.py"
+                --app $<TARGET_FILE:PluginBasedApp>
+                --json "${CMAKE_BINARY_DIR}/build-info.json"
+                --version "${PROJECT_VERSION}"
+        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+    )
+    if(APPLE)
+        add_test(NAME native_version_metadata
+            COMMAND "${Python3_EXECUTABLE}"
+                    "${CMAKE_SOURCE_DIR}/tests/native_version_metadata_checks.py"
+                    --app-bundle $<TARGET_BUNDLE_DIR:PluginBasedApp>
+                    --version "${PROJECT_VERSION}"
+            WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+        )
+    endif()
     add_executable(PluginMetadataValidatorTest
         tests/tst_plugin_metadata_validator.cpp
         core/PluginMetadataValidator.cpp
@@ -286,6 +377,31 @@ if(BUILD_TESTING)
         WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
     )
     set(PLAYPLUGIN_TEST_PLUGIN_ROOT "${CMAKE_SOURCE_DIR}/plugins")
+    add_executable(PlayPluginPresenterTest
+        tests/tst_playplugin_presenter.cpp
+        tests/fakes/playplugin/video/FFmpegSurface.h
+        "${PLAYPLUGIN_TEST_PLUGIN_ROOT}/PlayPlugin/src/playback/QtRhiVideoPresenter.cpp"
+        "${PLAYPLUGIN_TEST_PLUGIN_ROOT}/PlayPlugin/src/playback/SdkVideoFrameBridge.cpp"
+    )
+    target_include_directories(PlayPluginPresenterTest PRIVATE
+        "${CMAKE_SOURCE_DIR}/tests/fakes/playplugin"
+        "${PLAYPLUGIN_TEST_PLUGIN_ROOT}/PlayPlugin/src"
+        "${CMAKE_SOURCE_DIR}/sdk/media_core/src"
+    )
+    target_link_libraries(PlayPluginPresenterTest PRIVATE
+        Qt6::Core
+        Qt6::Test
+        media_sdk::playback_runtime
+        media_sdk::core
+        FFmpeg::all
+    )
+    if(APPLE)
+        target_link_libraries(PlayPluginPresenterTest PRIVATE "-framework CoreVideo")
+    endif()
+    pluginbased_enable_test_assertions(PlayPluginPresenterTest)
+    add_test(NAME playplugin_presenter COMMAND PlayPluginPresenterTest)
+    set_tests_properties(playplugin_presenter PROPERTIES TIMEOUT 30)
+
     add_executable(PlayPluginPlaybackCompletionTest
         tests/tst_playplugin_playback_completion.cpp
         "${PLAYPLUGIN_TEST_PLUGIN_ROOT}/PlayPlugin/src/playback/PlaybackCompletionTracker.cpp"
@@ -301,6 +417,22 @@ if(BUILD_TESTING)
         COMMAND $<TARGET_FILE:PlayPluginPlaybackCompletionTest>
         WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
     )
+    add_executable(PlayPluginPlaybackSeekTest
+        tests/tst_playplugin_playback_seek.cpp
+        "${PLAYPLUGIN_TEST_PLUGIN_ROOT}/PlayPlugin/src/playback/PlaybackSeek.cpp"
+    )
+    target_include_directories(PlayPluginPlaybackSeekTest PRIVATE
+        "${PLAYPLUGIN_TEST_PLUGIN_ROOT}/PlayPlugin/src"
+    )
+    target_link_libraries(PlayPluginPlaybackSeekTest PRIVATE
+        Qt6::Core
+        Qt6::Test
+    )
+    add_test(NAME playplugin_playback_seek
+        COMMAND $<TARGET_FILE:PlayPluginPlaybackSeekTest>
+        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+    )
+    pluginbased_enable_test_assertions(PlayPluginPlaybackSeekTest)
     add_executable(PlayPluginPendingSeekRequestsTest
         tests/tst_playplugin_pending_seek_requests.cpp
     )
@@ -335,6 +467,124 @@ if(BUILD_TESTING)
         COMMAND $<TARGET_FILE:PlayPluginSdkPlaybackAdapterTest>
         WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
     )
+    add_executable(PlayPluginVideoFrameBridgeTest
+        tests/tst_playplugin_video_frame_bridge.cpp
+        "${PLAYPLUGIN_TEST_PLUGIN_ROOT}/PlayPlugin/src/playback/SdkVideoFrameBridge.cpp"
+    )
+    target_include_directories(PlayPluginVideoFrameBridgeTest PRIVATE
+        "${PLAYPLUGIN_TEST_PLUGIN_ROOT}/PlayPlugin/src"
+        "${CMAKE_SOURCE_DIR}/sdk/media_core/src"
+    )
+    target_link_libraries(PlayPluginVideoFrameBridgeTest PRIVATE
+        Qt6::Core
+        media_sdk::core
+        FFmpeg::all
+    )
+    if(APPLE)
+        target_link_libraries(PlayPluginVideoFrameBridgeTest PRIVATE
+            "-framework CoreVideo"
+        )
+    endif()
+    add_test(NAME playplugin_video_frame_bridge
+        COMMAND $<TARGET_FILE:PlayPluginVideoFrameBridgeTest>
+        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+    )
+    set(PLAYPLUGIN_TEST_SRC "${PLAYPLUGIN_TEST_PLUGIN_ROOT}/PlayPlugin/src")
+    add_library(PlayPluginQtAudioTestSupport STATIC "${PLAYPLUGIN_TEST_SRC}/playback/QtAudioOutput.cpp")
+    target_include_directories(PlayPluginQtAudioTestSupport PUBLIC "${PLAYPLUGIN_TEST_SRC}")
+    target_link_libraries(PlayPluginQtAudioTestSupport PUBLIC Qt6::Multimedia media_sdk::playback_runtime)
+
+    add_executable(PlayPluginQtAudioOutputTest tests/tst_playplugin_qt_audio_output.cpp)
+    target_link_libraries(PlayPluginQtAudioOutputTest PRIVATE PlayPluginQtAudioTestSupport Qt6::Test)
+    pluginbased_enable_test_assertions(PlayPluginQtAudioOutputTest)
+    add_test(NAME playplugin_qt_audio_output COMMAND PlayPluginQtAudioOutputTest)
+    set_tests_properties(playplugin_qt_audio_output PROPERTIES TIMEOUT 30)
+
+    function(add_playplugin_playback_test target test_name source)
+        add_executable(${target}
+            ${source}
+            tests/fakes/playplugin/video/FFmpegSurface.h
+            "${PLAYPLUGIN_TEST_SRC}/model/MediaInfo.h"
+            "${PLAYPLUGIN_TEST_SRC}/playback/PlayerEngine.cpp"
+            "${PLAYPLUGIN_TEST_SRC}/playback/PlaybackPipeline.cpp"
+            "${PLAYPLUGIN_TEST_SRC}/playback/PlaybackSeek.cpp"
+            "${PLAYPLUGIN_TEST_SRC}/playback/PlaybackCompletionTracker.cpp"
+            "${PLAYPLUGIN_TEST_SRC}/playback/SdkPlaybackAdapter.cpp"
+            "${PLAYPLUGIN_TEST_SRC}/playback/QtRhiVideoPresenter.cpp"
+            "${PLAYPLUGIN_TEST_SRC}/playback/SdkVideoFrameBridge.cpp"
+        )
+        target_include_directories(${target} PRIVATE
+            "${CMAKE_SOURCE_DIR}/tests/fakes/playplugin"
+            "${PLAYPLUGIN_TEST_SRC}"
+            "${CMAKE_SOURCE_DIR}/sdk/media_core/src"
+        )
+        target_link_libraries(${target} PRIVATE
+            Qt6::Core Qt6::Test Qt6::Qml PluginBasedPlugin PluginBasedLogger
+            media_sdk::playback_session media_sdk::audio_ffmpeg FFmpeg::all
+        )
+        if(APPLE)
+            target_link_libraries(${target} PRIVATE
+                media_sdk::platform_audio_macos "-framework CoreVideo")
+        else()
+            target_link_libraries(${target} PRIVATE PlayPluginQtAudioTestSupport)
+        endif()
+        pluginbased_enable_test_assertions(${target})
+        add_test(NAME ${test_name} COMMAND ${target})
+        set_tests_properties(${test_name} PROPERTIES TIMEOUT 30)
+    endfunction()
+    add_playplugin_playback_test(PlayPluginPlaybackTest playplugin_playback tests/tst_playplugin_playback.cpp)
+
+    add_playplugin_playback_test(PlayPluginQtAudioIntegrationTest playplugin_qt_audio_integration
+        tests/tst_playplugin_qt_audio_integration.cpp)
+    target_sources(PlayPluginQtAudioIntegrationTest PRIVATE
+        "${PLAYPLUGIN_TEST_SRC}/playback/PlayPluginSession.cpp"
+        "${PLAYPLUGIN_TEST_SRC}/model/PlaylistModel.cpp")
+    target_compile_definitions(PlayPluginQtAudioIntegrationTest PRIVATE PLAYPLUGIN_TEST_QT_AUDIO)
+    if(APPLE)
+        target_link_libraries(PlayPluginQtAudioIntegrationTest PRIVATE PlayPluginQtAudioTestSupport)
+    endif()
+    set_tests_properties(playplugin_qt_audio_integration PROPERTIES TIMEOUT 45)
+
+    add_playplugin_playback_test(PlayPluginSessionTest playplugin_session tests/tst_playplugin_session.cpp)
+    target_sources(PlayPluginSessionTest PRIVATE
+        "${PLAYPLUGIN_TEST_SRC}/../PlayPlugin.cpp"
+        "${PLAYPLUGIN_TEST_SRC}/playback/PlaybackContext.cpp"
+        "${PLAYPLUGIN_TEST_SRC}/playback/PlayPluginSession.cpp"
+        "${PLAYPLUGIN_TEST_SRC}/model/PlaylistModel.cpp"
+    )
+
+    add_executable(PluginPageLifecycleTest tests/tst_plugin_page_lifecycle.cpp)
+    target_compile_definitions(PluginPageLifecycleTest PRIVATE
+        TEST_QML_DIR="${CMAKE_SOURCE_DIR}/tests/qml"
+    )
+    target_link_libraries(PluginPageLifecycleTest PRIVATE
+        Qt6::Gui Qt6::Qml Qt6::Quick Qt6::QuickControls2 Qt6::Test
+    )
+    pluginbased_enable_test_assertions(PluginPageLifecycleTest)
+    add_test(NAME plugin_page_lifecycle COMMAND PluginPageLifecycleTest)
+    set_tests_properties(plugin_page_lifecycle PROPERTIES
+        ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 45
+    )
+
+    if(TARGET PlayPlugin)
+        add_executable(PlayPluginNavigationTest tests/tst_playplugin_navigation.cpp)
+        target_compile_definitions(PlayPluginNavigationTest PRIVATE
+            PLAYPLUGIN_LIBRARY="$<TARGET_FILE:PlayPlugin>"
+            TEST_BUILD_DIR="${CMAKE_BINARY_DIR}"
+            TEST_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+        )
+        target_link_libraries(PlayPluginNavigationTest PRIVATE
+            Qt6::Core Qt6::Gui Qt6::Qml Qt6::Quick Qt6::QuickControls2 Qt6::Test
+            PluginBasedPlugin PluginBasedLogger QtQuickComponents
+        )
+        add_dependencies(PlayPluginNavigationTest PlayPlugin PluginBased_copy_themes)
+        pluginbased_enable_test_assertions(PlayPluginNavigationTest)
+        add_test(NAME playplugin_navigation COMMAND PlayPluginNavigationTest)
+        set_tests_properties(playplugin_navigation PROPERTIES
+            ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 45
+        )
+    endif()
+
     add_test(NAME app_theme_service_checks
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tests/app_theme_service_checks.py"
         WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
@@ -343,4 +593,21 @@ if(BUILD_TESTING)
         COMMAND $<TARGET_FILE:PluginGeneratorBackendSmokeTest>
         WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
     )
+    pluginbased_enable_test_assertions(
+        PluginMetadataValidatorTest
+        PluginDiscoveryTest
+        PlayPluginPlaybackCompletionTest
+        PlayPluginPendingSeekRequestsTest
+        PlayPluginSdkPlaybackAdapterTest
+        PlayPluginVideoFrameBridgeTest
+    )
+    if(WIN32)
+        # A plain Qt kit is not on PATH. Resolve the DLL directories per configuration.
+        get_property(_host_tests DIRECTORY PROPERTY TESTS)
+        set_property(TEST ${_host_tests} APPEND PROPERTY ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>"
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:PluginBasedLogger>"
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:QtQuickComponents>"
+        )
+    endif()
 endif()

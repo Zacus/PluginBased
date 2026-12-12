@@ -2,7 +2,7 @@
 
 基于 Qt 6 / QML 的通用插件化应用宿主。以**应用面板**为主页，插件以卡片形式展示，点击进入；业务能力由插件提供，支持运行时动态加载 `.dll/.so` 插件。
 
-当前仓库同时包含一个播放领域的 Media SDK 演进实现：`PlayPlugin` 通过 SDK core 解封装/解码，通过独立帧通道把音视频帧交给 Qt 展示层或 SDK runtime，控制事件与帧数据通道已经解耦。
+仓库同时包含 Media SDK。`PlayPlugin` 在当前进程内保留播放会话，页面负责交互和视频输出。详见[播放器返回与恢复](#播放器返回与恢复)。
 
 ---
 
@@ -23,7 +23,8 @@ PluginBased/
 │   ├── CrashHandler.h/.cpp      # Crash 捕获（Windows MiniDump / Unix signal）
 │   └── qml/
 │       ├── main.qml             # 根窗口 + StackView 导航
-│       ├── HomePanel.qml        # 应用主页（插件卡片面板）
+│       ├── PluginPage.qml       # 加载插件页面，按栈顶状态通知活动项
+│       └── HomePanel.qml        # 应用主页（插件卡片面板）
 │
 ├── core/                        # 宿主核心接口
 │   ├── PluginManager.h/.cpp     # 插件管理器，QML_SINGLETON
@@ -65,26 +66,34 @@ PluginBased/
 
 | 库 | 版本 | 用途 |
 |---|---|---|
-| Qt | 6.5+ | 框架：Core / Gui / Quick / QuickControls2 / Multimedia |
-| spdlog | 1.12+ | 结构化日志 |
-| fmt | 10+ | 格式化（spdlog 依赖） |
-| FFmpeg | 5.0+ | Media SDK demux/decode、重采样、像素转换 |
-| pkgconf/pkg-config | 任意 | CMake 查找 FFmpeg pkg-config 模块 |
+| Qt | 6.8.3 | 官方预编译框架：Core / Gui / Quick / QuickControls2 / Multimedia / ShaderTools |
+| spdlog | 1.17.0#0 | 结构化日志 |
+| fmt | 由固定 baseline 解析 | 格式化（spdlog 依赖） |
+| FFmpeg | 8.0.1#2 | Media SDK demux/decode、重采样、像素转换 |
+| pkgconf/pkg-config | 2.5.1#4 | CMake 查找 FFmpeg pkg-config 模块 |
 | CoreAudio / AudioUnit | macOS 系统框架 | SDK runtime 的 macOS 音频输出 |
 
-项目顶层通过 `FetchContent` 引入相邻目录 `../QtQuickComponents`，构建前请确保该目录存在，或在 `CMakeLists.txt` 中替换为对应的远程仓库来源。
+项目顶层通过 `FetchContent` 自动获取 `QtQuickComponents`，并固定到提交
+`e91f737666f9cfc8472a40de01f660a0bd8019fb`，新 clone 不需要准备相邻仓库。
+
+Qt 不由 vcpkg 提供。请通过 Qt 官方安装器安装 Desktop Qt 6.8.3，并选择
+`qtmultimedia` 与 `qtshadertools` 模块；项目会在配置时拒绝其他 Qt 版本。
+
+vcpkg manifest 当前固定在 baseline
+`ea1a7396b05637a53bf23c078647ecc0edee4b80`，直接依赖锁定为
+`spdlog 1.17.0#0`、`ffmpeg 8.0.1#2` 和 `pkgconf 2.5.1#4`。本地 vcpkg checkout
+应使用同一提交；升级流程见 [BUILD.md](BUILD.md)。
 
 ---
 
 ## 快速构建
 
 ```bash
-# 配置（vcpkg manifest 会自动安装 spdlog、fmt、pkgconf、ffmpeg）
-cmake -B build -DCMAKE_BUILD_TYPE=Debug \
-      -DCMAKE_TOOLCHAIN_FILE=/path/to/vcpkg/scripts/buildsystems/vcpkg.cmake
+# 首次执行：检查 Ninja，准备固定版本的 vcpkg/Qt，并配置 Debug
+python3 tools/setup_build_environment.py --configure debug
 
-# 构建
-cmake --build build --parallel
+# 配置与构建（manifest 会自动安装 spdlog、fmt、pkgconf、ffmpeg）
+cmake --build --preset debug --parallel
 
 # 运行
 ./build/app/PluginBasedApp
@@ -94,8 +103,12 @@ python3 tests/playplugin_regression_checks.py
 python3 tests/plugin_generator_checks.py
 
 # CTest 汇总验证
-ctest --test-dir build --output-on-failure
+ctest --preset debug
 ```
+
+`debug`/`release` Preset 不包含个人路径，默认使用
+`~/vcpkg/vcpkg-master` 和当前平台的 `~/Qt/6.8.3/<kit>`。如果依赖在其他
+位置，可用 `VCPKG_ROOT` 和 `QT_ROOT` 覆盖；所有配置统一采用 Ninja。
 
 详细说明、Release 构建、打包步骤见 [BUILD.md](BUILD.md)。
 
@@ -103,7 +116,7 @@ ctest --test-dir build --output-on-failure
 
 ## 自动化验证
 
-项目启用 CTest，当前注册 36 项检查。验证覆盖宿主、插件、播放 SDK core、runtime、macOS 音频平台层和架构约束：
+项目通过 CTest 验证宿主、插件、播放 SDK、平台音频输出和架构约束。各平台启用的测试有所不同，可用 `ctest --preset debug -N` 查看本机构建的测试清单。
 
 | 范围 | 代表性测试 |
 |---|---|
@@ -111,6 +124,7 @@ ctest --test-dir build --output-on-failure
 | 播放队列与 seek | `playplugin_frame_queue`、`playplugin_playback_data_bridge`、`playplugin_pending_seek_requests` |
 | Media SDK core | `media_sdk_core_frame_contract`、`media_sdk_core_ffmpeg_integration`、`media_sdk_core_playback_worker` |
 | SDK runtime | `media_sdk_playback_runtime_frame_queue`、`media_sdk_playback_runtime_av_sync_scheduler`、`media_sdk_playback_runtime_player_mock` |
+| Qt 音频与播放集成 | `playplugin_qt_audio_output`、`playplugin_qt_audio_integration` |
 | macOS 音频平台层 | `media_sdk_platform_audio_macos_engine`、`media_sdk_platform_audio_macos_ring_buffer` |
 | 宿主与插件基础能力 | `plugin_metadata_validator`、`plugin_discovery`、`plugin_generator_backend_smoke`、`i18n_architecture_checks` |
 
@@ -120,7 +134,16 @@ ctest --test-dir build --output-on-failure
 ctest --test-dir build --output-on-failure
 ```
 
-GitHub Actions workflow 位于 `.github/workflows/ci.yml`。CI 在 macOS 上 checkout 本仓库、相邻 `QtQuickComponents` 仓库和 vcpkg，随后执行 configure、build、CTest。
+[GitHub Actions](.github/workflows/ci.yml) 配置了 macOS、Ubuntu 和 Windows 三个平台。PR 执行 Debug 构建和 CTest。推送到 `main` 或手动触发工作流会执行 Release 构建、CTest、打包和校验，分别生成 DMG、tar.gz 和 zip。版本标签会额外触发发布检查。
+
+---
+
+## 版本与问题诊断
+
+“关于”窗口只显示产品版本和八位构建号，不暴露编译器、源码状态或机器信息。
+报告问题时可点击“复制诊断信息”；也可以运行 `PluginBasedApp --version` 查看简要
+版本，运行 `PluginBasedApp --build-info` 或读取发布包内的 `build-info.json` 获取
+完整且经过隐私约束的构建身份。
 
 ---
 
@@ -176,21 +199,23 @@ language         = en_US    ; 默认 en_US，当前支持 en_US / zh_CN
 
 实现 `IAppPlugin` 通用插件接口，编译为动态库并在根目录 `plugins.json` 中启用后，即可从构建或发布包的 `plugins/` 目录加载。卡片面板会在 `pluginsReady` 信号触发后动态渲染插件卡片。
 
-宿主只负责插件加载、生命周期和页面路由；播放器、转码器或其他具体业务能力都由插件内部实现。当前 `PlayPlugin` 是一个自包含播放器插件，内部包含播放桥、音视频渲染、播放列表模型和 QML 界面；解封装、解码、硬解后端和 runtime 播放调度逐步收敛到 `sdk/`。
+宿主负责加载插件和页面导航。提供 QML 界面的插件可以在页面根对象实现 `function setHostActive(active)`。页面加载完毕、入栈过渡结束且仍在栈顶时，`PluginPage` 通知一次 `true`。离开或替换时通知已激活的页面 `false`。未实现该函数的插件沿用原有行为。插件仍需处理输出对象被直接销毁的情况。
+
+### 播放器返回与恢复
+
+`PlayPlugin` 在初始化时创建一个 `PlayPluginSession`。返回主页会销毁播放器页面，播放列表、当前项、媒体、进度、音量、静音、已确认倍率和列表抽屉开关由插件保留到关闭。应用重启后从默认状态开始。
+
+- 播放中返回主页会暂停。重新进入且新窗口的输出项绑定成功后，从暂停处继续，不补播离开时间。
+- 已手动暂停时保持暂停。离开前的定位请求完成后，新页面可显示对应预览。停止、播放失败或播放到结尾后不会自动播放。
+- 页面切换复用现有 SDK 会话。列表项由用户选择时才发起打开请求，页面重建只读取列表。连续快进以最近一次请求的位置为基准，定位与切速互斥。
 
 ### Media SDK 与播放链路
 
-播放链路按“控制事件”和“帧数据”拆分：
+- `sdk/media_core` 负责 FFmpeg 解封装、解码和帧存储。`sdk/media_playback_session` 编排打开、播放、暂停、定位、降级和结束。
+- `sdk/media_playback_runtime` 管理时钟、音视频同步、队列及排空。macOS 使用 `CoreAudioAudioOutput`，Windows 和 Linux 通过 [QtAudioOutput](plugins/PlayPlugin/src/playback/QtAudioOutput.cpp) 使用系统默认音频输出。无音轨的视频可在没有音频设备时播放。带音轨的媒体需要可用的音频设备，详见 [构建与验证说明](BUILD.md#播放与音频设备验证)。
+- `PlayerEngine` 和 `PlaybackPipeline` 通过 `SdkPlaybackAdapter` 调用 SDK。`QtRhiVideoPresenter` 缓存最新一帧，在 GUI 线程向当前 `FFmpegSurface` 提交，场景图负责绘制。
 
-- `sdk/media_core` 负责打开媒体、FFmpeg demux/decode、VideoToolbox 后端、帧格式封装和 `media_sdk::Player` 控制入口。
-- `media_sdk::IEventSink` 只传递控制事件，例如媒体信息、状态、seek 完成、进度、EOF 和错误。
-- `media_sdk::IDecodeFrameSink` 只传递解码后的音频/视频帧，返回结构化推帧状态，区分 accepted、backpressured、stale generation、cancelled 和 closed。
-- `plugins/PlayPlugin/src/playback/QtPlaybackAdapter` 是 Legacy Qt 播放链路的 SDK 边界，把 SDK frame sink 推入现有 Qt 帧队列，并把控制事件 marshal 回 Qt 对象线程。
-- `plugins/PlayPlugin/src/playback/PlaybackDataBridge` 管理 session/generation 过滤、可取消背压、EOF drain 和数据通道诊断。seek 取消和真正 stop/abort 使用不同状态，避免把旧 generation 唤醒误报为解码错误。
-- `sdk/media_playback_runtime` 提供 runtime 侧 A/V 时钟、渲染帧队列背压、present tracking、native fallback 和 mock player 测试覆盖。
-- `sdk/media_platform_audio_macos` 使用 AudioUnit/CoreAudio 输出音频，实时回调路径使用专用 ring buffer，避免在音频回调中走阻塞锁。
-
-当前 `PlayPlugin` 仍保留 Legacy Qt 展示链路，SDK runtime 可作为后续切换目标；插件层只做展示、QML 状态和 Qt RHI/Surface 对接，不再依赖通过 `PlayerEvent` 发送音视频帧。
+会话生命周期、线程边界和回归测试命令见[播放执行流程](plugins/PlayPlugin/PlayPluginExecutionFlow.md)。
 
 ### QML 类型注册
 
@@ -198,10 +223,11 @@ language         = en_US    ; 默认 en_US，当前支持 en_US / zh_CN
 |---|---|---|---|
 | `AppController` | `PluginBased 1.0` | `QML_SINGLETON` | `AppController.quit()` |
 | `PluginManager` | `PluginBased 1.0` | `QML_SINGLETON` | `PluginManager.pluginCount` |
-| `PlayerEngine` | `PlayPlugin 1.0` | `QML_ELEMENT` | `PlayerEngine { }` |
-| `PlaylistModel` | `PlayPlugin 1.0` | `QML_ELEMENT` | `PlaylistModel { }` |
+| `PlayerEngine` | `PlayPlugin 1.0` | `QML_ELEMENT` | `PlaybackContext.session.engine` |
+| `PlaylistModel` | `PlayPlugin 1.0` | `QML_ELEMENT` | `PlaybackContext.session.playlist` |
 | `FFmpegSurface` | `PlayPlugin 1.0` | `QML_ELEMENT` | 播放器视频输出项 |
-| `PlaybackContext` | `PlayPlugin 1.0` | `QML_SINGLETON` | 插件内部共享播放上下文 |
+| `PlaybackContext` | `PlayPlugin 1.0` | `QML_SINGLETON` | `session` 在初始化前和关闭时为空 |
+| `PlayPluginSession` | `PlayPlugin 1.0` | `QML_UNCREATABLE` | `PlaybackContext.session`，由插件创建 |
 | `MediaInfo` | `PlayPlugin 1.0` | `QML_UNCREATABLE` | 只读，由 C++ 创建 |
 
 ### Crash 捕获

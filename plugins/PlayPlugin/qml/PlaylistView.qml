@@ -6,8 +6,15 @@ import QuickUI.Components 1.0
 Item {
     id: root
 
-    property var playlistModel: null
+    required property bool interactive
+    required property QtObject playlistModel
+    enabled: interactive
     signal closeRequested()
+
+    function selectItem(index) {
+        if (interactive && playlistModel && index >= 0 && index < playlistModel.count)
+            playlistModel.currentIndex = index
+    }
 
     Rectangle {
         anchors.fill: parent
@@ -53,7 +60,7 @@ Item {
                     fontSize: 14
                     enabled: listView.count > 0
                     onClicked: {
-                        if (root.playlistModel)
+                        if (root.interactive && root.playlistModel)
                             root.playlistModel.clear()
                     }
                 }
@@ -62,7 +69,7 @@ Item {
                     iconText: "×"
                     tooltip: qsTr("Close playlist")
                     fontSize: 17
-                    onClicked: root.closeRequested()
+                    onClicked: if (root.interactive) root.closeRequested()
                 }
             }
 
@@ -108,10 +115,7 @@ Item {
 
                 TapHandler {
                     acceptedButtons: Qt.LeftButton
-                    onDoubleTapped: {
-                        if (root.playlistModel)
-                            root.playlistModel.currentIndex = index
-                    }
+                    onDoubleTapped: root.selectItem(index)
                 }
 
                 Rectangle {
@@ -164,7 +168,7 @@ Item {
                         visible: delegateHover.hovered
                         tooltip: qsTr("Remove")
                         onClicked: {
-                            if (root.playlistModel)
+                            if (root.interactive && root.playlistModel)
                                 root.playlistModel.remove(index)
                         }
                     }

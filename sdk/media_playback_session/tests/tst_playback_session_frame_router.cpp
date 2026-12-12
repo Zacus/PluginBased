@@ -52,7 +52,9 @@ media_sdk::EventMetadata coreTimeline(std::uint64_t sessionId, std::uint64_t gen
     };
 }
 
-media_sdk::DecodeFrameMetadata decodeMetadata(std::uint64_t sessionId, std::uint64_t generation)
+media_sdk::DecodeFrameMetadata decodeMetadata(
+    std::uint64_t sessionId,
+    std::uint64_t generation)
 {
     return {
         .sessionId = sessionId,

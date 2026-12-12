@@ -37,13 +37,8 @@ struct FFmpegSurfaceDiagnostics
  *       id: videoSurface
  *       anchors.fill: parent
  *   }
- *   // C++ 侧：
- *   connect(presenter, &QtRhiVideoPresenter::frameReady,
- *           surface, &FFmpegSurface::onFrameReady);
- *
- * 线程安全：
- *   onFrameReady 在主线程被调用，
- *   updatePaintNode 在 Qt 渲染线程调用，两者通过 m_mutex + m_pendingFrame 同步。
+ * 主线程通过 submitFrame 提交画面。渲染线程在 updatePaintNode 中
+ * 同时取出画面和来源编号，以便过滤旧页面和旧媒体的故障。
  */
 class FFmpegSurface : public QQuickItem
 {
@@ -62,25 +57,34 @@ class FFmpegSurface : public QQuickItem
     }
     void setAspectRatioMode(Qt::AspectRatioMode mode);
     Q_INVOKABLE bool supportsNativeVideoToolboxRendering() const;
+    void submitFrame(const VideoFrameDataPtr& frame, quint64 bindingId, quint64 contentId);
     FFmpegSurfaceDiagnostics diagnosticsSnapshot() const;
     void resetDiagnostics();
 
   public slots:
-    /** 接收 presenter 提交的 CPU fallback 帧 */
+    /** 兼容未提供来源编号的调用者 */
     void onFrameReady(const VideoFrameDataPtr& frame);
     void clear();
 
   signals:
     void aspectRatioModeChanged();
     void nativeRenderingFailed();
+    void nativeFrameFailed(quint64 bindingId, quint64 contentId);
 
   protected:
     QSGNode* updatePaintNode(QSGNode* old, UpdatePaintNodeData*) override;
 
   private:
+    struct Submission {
+        VideoFrameDataPtr frame;
+        quint64 bindingId = 0;
+        quint64 contentId = 0;
+    };
+
+    void requestUpdate();
+
     QMutex m_mutex;
-    VideoFrameDataPtr m_pendingFrame; // 待上屏的帧（主线程写，渲染线程读）
-    bool m_dirty = false;             // 是否有新帧待渲染
+    Submission m_pendingFrame;
     bool m_clearPending = false;
     int m_nativeRenderingFailureLogs = 0;
     std::atomic_uint64_t m_nativeTextureCreated { 0 };

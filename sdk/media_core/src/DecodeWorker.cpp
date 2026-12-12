@@ -92,7 +92,9 @@ DecodeWorker::DecodeWorker(PlayerConfig config, IEventSink& events, IDecodeFrame
     : m_config(std::move(config))
     , m_events(events)
     , m_frames(frames)
+    , m_decodePerformance(m_config.decodePerformanceReportInterval)
 {
+    m_decodePerformance.reset();
     m_thread = std::make_unique<WorkerThread>([this](WorkerStopToken stopToken) {
         run(stopToken);
     });
@@ -123,6 +125,34 @@ Result<void> DecodeWorker::submitOpen(const std::filesystem::path& path)
     return Result<void>::success();
 }
 
+PlayerDiagnostics DecodeWorker::diagnostics() const
+{
+    const auto stats = m_videoFrameProcessor.picturePoolStats();
+    const auto decoderPool = std::atomic_load(&m_decoderBufferPoolDiagnostics);
+    const auto decoderStats = decoderPool
+        ? decoderPool->stats()
+        : DecoderBufferPoolStats {};
+    return {
+        .videoPicturePool = {
+            .acquireCount = stats.acquireCount,
+            .reuseCount = stats.reuseCount,
+            .allocationCount = stats.allocationCount,
+            .transientAllocationCount = stats.transientAllocationCount,
+            .highWatermark = stats.highWatermark,
+            .retainedCount = stats.retainedCount,
+            .inFlightCount = stats.inFlightCount,
+        },
+        .decoderBufferPool = {
+            .callbackCount = decoderStats.callbackCount,
+            .pooledFrameCount = decoderStats.pooledFrameCount,
+            .fallbackCount = decoderStats.fallbackCount,
+            .poolRebuildCount = decoderStats.poolRebuildCount,
+            .planeAcquireCount = decoderStats.planeAcquireCount,
+            .planeAllocationCount = decoderStats.planeAllocationCount,
+        },
+    };
+}
+
 void DecodeWorker::submitPlay()
 {
     submit({ .type = CommandType::Play });
@@ -145,13 +175,25 @@ Result<void> DecodeWorker::submitSeek(std::chrono::milliseconds position)
 
 Result<void> DecodeWorker::submitSeek(std::chrono::milliseconds position, SeekPlaybackMode mode)
 {
+    return submitSeek(position, mode, 0);
+}
+
+Result<void> DecodeWorker::submitSeek(std::chrono::milliseconds position,
+                                      SeekPlaybackMode mode,
+                                      SeekRequestId requestId)
+{
     if (position < std::chrono::milliseconds { 0 })
     {
         return Result<void>::failure(makeError(MediaErrorCode::SeekFailed,
                                               "Cannot seek to a negative position"));
     }
 
-    submit({ .type = CommandType::Seek, .position = position, .seekPlaybackMode = mode });
+    submit({
+        .type = CommandType::Seek,
+        .position = position,
+        .seekPlaybackMode = mode,
+        .seekRequestId = requestId,
+    });
     return Result<void>::success();
 }
 
@@ -231,9 +273,16 @@ void DecodeWorker::handleCommand(Command command, WorkerStopToken stopToken)
         }
         break;
     case CommandType::Pause:
+    {
+        const bool finishSeek = m_playing && needsPlayingSeekPreroll();
         m_playing = false;
         emitState(PlayerState::Paused);
+        // A pause can arrive between starting a seek (including a rate change)
+        // and its first target frame. Finish that request without resuming playback.
+        if (finishSeek)
+            decodeSeekPreroll(stopToken);
         break;
+    }
     case CommandType::Stop:
         closeMedia();
         emitState(PlayerState::Stopped);
@@ -245,7 +294,7 @@ void DecodeWorker::handleCommand(Command command, WorkerStopToken stopToken)
         const bool resumeAfterSeek = command.seekPlaybackMode == SeekPlaybackMode::ResumePlayback;
         const bool wasPlaying = m_playing || resumeAfterSeek;
         const auto seekPosition = command.position;
-        if (!handleSeek(seekPosition, wasPlaying))
+        if (!handleSeek(seekPosition, wasPlaying, command.seekRequestId))
             break;
         if (resumeAfterSeek && !m_playing)
         {
@@ -264,8 +313,10 @@ void DecodeWorker::handleCommand(Command command, WorkerStopToken stopToken)
 void DecodeWorker::handleOpen(const std::filesystem::path& path)
 {
     closeMedia();
+    m_decodePerformance.reset();
     auto opened = m_demuxer.open(path, {
         .enableHardwareDecode = m_config.enableHardwareDecode,
+        .enableDecoderBufferPool = m_config.enableDecoderBufferPool,
     });
     if (!opened.ok())
     {
@@ -275,6 +326,7 @@ void DecodeWorker::handleOpen(const std::filesystem::path& path)
     }
 
     m_media = std::move(opened.value());
+    std::atomic_store(&m_decoderBufferPoolDiagnostics, m_media.decoderBufferPool);
     ++m_sessionId;
     m_generation = 0;
     m_hasMedia = true;
@@ -301,58 +353,38 @@ void DecodeWorker::decodeUntilBlocked(WorkerStopToken stopToken)
                 return;
         }
 
-        const int ret = av_read_frame(m_media.formatContext.get(), packet.get());
-        if (ret == AVERROR_EOF)
+        if (!m_deferredAudio.empty())
         {
-            flushDecoders();
-            if (m_seekGate)
-                emitPendingSeekFallbackCompletion();
-            emitEvent(makeEvent(EndOfFileEvent {}));
-            m_playing = false;
-            emitState(PlayerState::Finished);
-            return;
-        }
-        if (ret < 0)
-        {
-            emitError(makeError(MediaErrorCode::DecodeFailed,
-                                "Failed to read media packet",
-                                avErrorString(ret)));
-            m_playing = false;
-            emitState(PlayerState::Error);
-            return;
+            auto frame = std::move(m_deferredAudio.front());
+            m_deferredAudio.pop_front();
+            m_deferredAudioBytes -= frame.samples().size();
+            if (publishAudioFrame(std::move(frame)) != StreamDecoder::FrameHandlerStatus::Continue)
+                return;
+            continue;
         }
 
-        if (packet->stream_index == m_media.videoStreamIndex && m_media.videoCodecContext)
-        {
-            const auto result = decodePacket(m_media.videoCodecContext.get(),
-                                             packet.get(),
-                                             m_media.formatContext->streams[m_media.videoStreamIndex]->time_base,
-                                             true);
-            if (!result.ok())
-            {
-                emitError(result.error());
-                m_playing = false;
-                emitState(PlayerState::Error);
-                return;
-            }
-        }
-        else if (packet->stream_index == m_media.audioStreamIndex && m_media.audioCodecContext)
-        {
-            const auto result = decodePacket(m_media.audioCodecContext.get(),
-                                             packet.get(),
-                                             m_media.formatContext->streams[m_media.audioStreamIndex]->time_base,
-                                             false);
-            if (!result.ok())
-            {
-                emitError(result.error());
-                m_playing = false;
-                emitState(PlayerState::Error);
-                return;
-            }
-        }
-
-        av_packet_unref(packet.get());
+        if (!readAndDecodePacket(packet.get()))
+            return;
     }
+}
+
+bool DecodeWorker::deferredAudioFull() const
+{
+    // Tiny PCM packets can precede a sparse video frame by several seconds.
+    // Budget frame objects and their samples together, independent of packetization.
+    constexpr std::size_t maxBytes = 8 * 1024 * 1024;
+    return m_deferredAudioBytes + m_deferredAudio.size() * sizeof(AudioFrame) >= maxBytes;
+}
+
+bool DecodeWorker::needsPlayingSeekPreroll() const
+{
+    if (!m_seekGate || deferredAudioFull())
+        return false;
+    if (!m_seekGate->completionSent())
+        return true;
+
+    // Audio can confirm a playing seek before a target video frame exists.
+    return m_media.videoCodecContext && !m_seekGate->firstVideoPts();
 }
 
 void DecodeWorker::decodeSeekPreroll(WorkerStopToken stopToken)
@@ -360,84 +392,60 @@ void DecodeWorker::decodeSeekPreroll(WorkerStopToken stopToken)
     if (!m_hasMedia)
         return;
 
-    const bool targetVideo = m_media.videoStreamIndex >= 0 && m_media.videoCodecContext;
-    const bool targetAudio = !targetVideo && m_media.audioStreamIndex >= 0 && m_media.audioCodecContext;
-    if (!targetVideo && !targetAudio)
-    {
-        emitPendingSeekFallbackCompletion();
-        return;
-    }
-
-    bool delivered = false;
     auto packet = makePacket();
 
-    while (!stopToken.stop_requested() && m_hasMedia && !m_playing && !delivered)
+    while (!stopToken.stop_requested() && m_hasMedia && !m_playing)
     {
         Command command;
         if (tryTakeCommand(command))
         {
+            const bool repeatedPause = command.type == CommandType::Pause;
             handleCommand(std::move(command), stopToken);
+            if (repeatedPause)
+                continue;
             return;
         }
 
-        const int ret = av_read_frame(m_media.formatContext.get(), packet.get());
-        if (ret == AVERROR_EOF)
-        {
-            flushDecoders();
-            if (m_seekGate)
-                emitPendingSeekFallbackCompletion();
+        if (!readAndDecodePacket(packet.get()))
             return;
-        }
-        if (ret < 0)
-        {
-            emitError(makeError(MediaErrorCode::DecodeFailed,
-                                "Failed to read media packet",
-                                avErrorString(ret)));
-            m_playing = false;
-            emitState(PlayerState::Error);
-            return;
-        }
-
-        if (targetVideo
-            && packet->stream_index == m_media.videoStreamIndex
-            && m_media.videoCodecContext)
-        {
-            const auto result = decodePacket(m_media.videoCodecContext.get(),
-                                             packet.get(),
-                                             m_media.formatContext->streams[m_media.videoStreamIndex]->time_base,
-                                             true,
-                                             targetVideo ? DecodePrerollTarget::Video : DecodePrerollTarget::None,
-                                             &delivered);
-            if (!result.ok())
-            {
-                emitError(result.error());
-                m_playing = false;
-                emitState(PlayerState::Error);
-            }
-        }
-        else if (targetAudio
-                 && packet->stream_index == m_media.audioStreamIndex
-                 && m_media.audioCodecContext)
-        {
-            const auto result = decodePacket(m_media.audioCodecContext.get(),
-                                             packet.get(),
-                                             m_media.formatContext->streams[m_media.audioStreamIndex]->time_base,
-                                             false,
-                                             targetAudio ? DecodePrerollTarget::Audio : DecodePrerollTarget::None,
-                                             &delivered);
-            if (!result.ok())
-            {
-                emitError(result.error());
-                m_playing = false;
-                emitState(PlayerState::Error);
-            }
-        }
-
-        av_packet_unref(packet.get());
     }
 }
 
-bool DecodeWorker::handleSeek(std::chrono::milliseconds position, bool wasPlaying)
+bool DecodeWorker::readAndDecodePacket(AVPacket* packet)
+{
+    const int ret = m_media.readPacket(packet);
+    if (ret == AVERROR_EOF)
+    {
+        if (flushDecoders() && emitPendingSeekFallbackCompletion() && m_playing)
+        {
+            emitEvent(makeEvent(EndOfFileEvent {}));
+            m_playing = false;
+            emitState(PlayerState::Finished);
+        }
+        return false;
+    }
+    if (ret < 0)
+    {
+        emitError(makeError(MediaErrorCode::DecodeFailed,
+                            "Failed to read media packet",
+                            avErrorString(ret)));
+        m_playing = false;
+        emitState(PlayerState::Error);
+        return false;
+    }
+
+    bool keepDecoding = true;
+    if (packet->stream_index == m_media.videoStreamIndex && m_media.videoCodecContext)
+        keepDecoding = decodePacket(packet, true);
+    else if (packet->stream_index == m_media.audioStreamIndex && m_media.audioCodecContext)
+        keepDecoding = decodePacket(packet, false);
+    av_packet_unref(packet);
+    return keepDecoding;
+}
+
+bool DecodeWorker::handleSeek(std::chrono::milliseconds position,
+                              bool wasPlaying,
+                              SeekRequestId requestId)
 {
     if (!m_hasMedia)
         return false;
@@ -451,13 +459,16 @@ bool DecodeWorker::handleSeek(std::chrono::milliseconds position, bool wasPlayin
         return false;
     }
 
+    m_deferredAudio.clear();
+    m_deferredAudioBytes = 0;
+    m_media.clearReadAhead();
     if (m_media.videoCodecContext)
         avcodec_flush_buffers(m_media.videoCodecContext.get());
     if (m_media.audioCodecContext)
         avcodec_flush_buffers(m_media.audioCodecContext.get());
     ++m_generation;
 
-    beginAccurateSeek(position, wasPlaying);
+    beginAccurateSeek(position, wasPlaying, requestId);
     return true;
 }
 
@@ -488,12 +499,17 @@ int DecodeWorker::seekDemuxer(std::chrono::milliseconds position)
     return ret;
 }
 
-void DecodeWorker::beginAccurateSeek(std::chrono::milliseconds position, bool preferAudioCompletion)
+void DecodeWorker::beginAccurateSeek(std::chrono::milliseconds position,
+                                     bool preferAudioCompletion,
+                                     SeekRequestId requestId)
 {
     const auto target = std::chrono::duration_cast<std::chrono::microseconds>(position);
     const bool hasAudio = m_media.audioStreamIndex >= 0 && m_media.audioCodecContext;
     const bool hasVideo = m_media.videoStreamIndex >= 0 && m_media.videoCodecContext;
+    // 暂停时仅定位到已知片长才允许预览尾帧，其他目标仍严格过滤目标前帧。
+    const bool atDuration = position.count() > 0 && position == m_media.info.duration;
     m_pendingSeekTarget = target;
+    m_pendingSeekRequestId = requestId;
     m_seekTailVideoFrame.reset();
     m_seekGate.emplace(SeekPrerollGateConfig {
         .target = target,
@@ -501,7 +517,7 @@ void DecodeWorker::beginAccurateSeek(std::chrono::milliseconds position, bool pr
         .hasVideo = hasVideo,
         .hasAudio = hasAudio,
         .preferAudioCompletion = preferAudioCompletion && hasAudio,
-        .allowVideoTailFallback = preferAudioCompletion && hasVideo,
+        .allowVideoTailFallback = hasVideo && (preferAudioCompletion || atDuration),
         .maxDiscardedVideoFrames = m_config.accurateSeekMaxDiscardedVideoFrames,
         .maxDiscardedAudioFrames = m_config.accurateSeekMaxDiscardedAudioFrames,
     });
@@ -528,6 +544,7 @@ void DecodeWorker::emitSeekCompletedIfReady()
             .firstVideoPts = firstVideo,
             .exact = true,
             .audioGap = audioGap,
+            .requestId = m_pendingSeekRequestId,
         }));
         const auto position = requested;
         emitEvent(makeEvent(PositionChangedEvent { position }));
@@ -538,6 +555,7 @@ void DecodeWorker::emitSeekCompletedIfReady()
     {
         m_seekGate.reset();
         m_pendingSeekTarget.reset();
+        m_pendingSeekRequestId = 0;
     }
 }
 
@@ -562,6 +580,7 @@ void DecodeWorker::emitSeekFallbackCompletion()
             .firstVideoPts = firstVideo,
             .exact = false,
             .audioGap = audioGap,
+            .requestId = m_pendingSeekRequestId,
         }));
         const auto position = requested;
         emitEvent(makeEvent(PositionChangedEvent { position }));
@@ -569,70 +588,78 @@ void DecodeWorker::emitSeekFallbackCompletion()
     }
 }
 
-void DecodeWorker::emitPendingSeekFallbackCompletion()
+bool DecodeWorker::emitPendingSeekFallbackCompletion()
 {
     if (!m_seekGate)
-        return;
+        return true;
 
-    // EOF 清理仍然要释放 gate；此时已经没有后续帧会绕过 seek 过滤。
     emitSeekFallbackCompletion();
-    publishSeekTailVideoFrameIfAvailable();
     m_seekGate.reset();
     m_pendingSeekTarget.reset();
-    m_seekTailVideoFrame.reset();
-}
+    m_pendingSeekRequestId = 0;
+    if (!m_seekTailVideoFrame)
+        return true;
 
-void DecodeWorker::publishSeekTailVideoFrameIfAvailable()
-{
-    if (!m_seekTailVideoFrame.has_value())
-        return;
-
-    // 目标点已经越过视频尾帧时不存在严格意义上的目标侧视频帧；
-    // EOF 后交付最近的目标前视频帧，避免 seek 到尾段后画面保持黑屏。
-    auto pushResult = m_frames.pushVideo(std::move(*m_seekTailVideoFrame), frameMetadata());
-    (void)handleFramePushResult(pushResult);
+    // No target-side video exists. Publish the last available frame only at EOF.
+    const auto result = m_frames.pushVideo(std::move(*m_seekTailVideoFrame), frameMetadata());
     m_seekTailVideoFrame.reset();
+    return handleFramePushResult(result) == StreamDecoder::FrameHandlerStatus::Continue;
 }
 
 void DecodeWorker::closeMedia()
 {
-    if (!m_hasMedia)
+    if (!m_hasMedia) {
+        m_pendingSeekRequestId = 0;
         return;
+    }
 
+    m_deferredAudio.clear();
+    m_deferredAudioBytes = 0;
     m_videoFrameProcessor.reset();
+    std::atomic_store(
+        &m_decoderBufferPoolDiagnostics,
+        std::shared_ptr<DecoderBufferPool> {});
     m_media = {};
     m_hasMedia = false;
     m_playing = false;
-    m_decodeStats = {};
+    m_decodePerformance.reset();
     m_seekGate.reset();
     m_pendingSeekTarget.reset();
+    m_pendingSeekRequestId = 0;
     m_seekTailVideoFrame.reset();
 }
 
-Result<void> DecodeWorker::decodePacket(AVCodecContext* codecContext,
-                                        const AVPacket* packet,
-                                        AVRational timeBase,
-                                        bool video,
-                                        DecodePrerollTarget prerollTarget,
-                                        bool* prerollDelivered)
+bool DecodeWorker::decodePacket(const AVPacket* packet, bool video)
 {
-    return m_streamDecoder.sendPacket(
-        codecContext,
-        packet,
-        timeBase,
-        [this, video, prerollTarget, prerollDelivered](AVFramePtr frame) {
-            if (video)
-                return handleDecodedVideoFrame(std::move(frame), prerollTarget, prerollDelivered);
-            return handleDecodedAudioFrame(std::move(frame), prerollTarget, prerollDelivered);
-        });
+    auto* codec = video ? m_media.videoCodecContext.get() : m_media.audioCodecContext.get();
+    const auto index = video ? m_media.videoStreamIndex : m_media.audioStreamIndex;
+    const auto timeBase = m_media.formatContext->streams[index]->time_base;
+    auto status = StreamDecoder::FrameHandlerStatus::Continue;
+    const auto onFrame = [&](AVFramePtr frame) {
+        status = video ? handleDecodedVideoFrame(std::move(frame))
+                       : handleDecodedAudioFrame(std::move(frame));
+        return status;
+    };
+    const auto result = packet ? m_streamDecoder.sendPacket(codec, packet, timeBase, onFrame)
+                               : m_streamDecoder.flush(codec, timeBase, onFrame);
+    if (!result.ok())
+    {
+        // A rejecting frame handler has already reported the specific failure.
+        if (status != StreamDecoder::FrameHandlerStatus::Reject)
+            emitError(result.error());
+        m_playing = false;
+        emitState(PlayerState::Error);
+        return false;
+    }
+
+    // A cancelled push is a successful decoder stop, but must stop this
+    // worker loop too, including during paused preroll and EOF draining.
+    return status == StreamDecoder::FrameHandlerStatus::Continue;
 }
 
-StreamDecoder::FrameHandlerStatus DecodeWorker::handleDecodedVideoFrame(
-    AVFramePtr frame,
-    DecodePrerollTarget prerollTarget,
-    bool* prerollDelivered)
+StreamDecoder::FrameHandlerStatus DecodeWorker::handleDecodedVideoFrame(AVFramePtr frame)
 {
-    ++m_decodeStats.decodedVideoFrames;
+    ++m_decodePerformance.stats().decodedVideoFrames;
     bool seekTargetVideoReady = false;
     std::chrono::microseconds seekTargetVideoPts { 0 };
     if (m_seekGate)
@@ -655,7 +682,7 @@ StreamDecoder::FrameHandlerStatus DecodeWorker::handleDecodedVideoFrame(
                     std::move(frame),
                     { .preferNativeVideoFrames = m_config.preferNativeVideoFrames },
                     m_media.hardwareDecoder.get(),
-                    &m_decodeStats);
+                    &m_decodePerformance.stats());
                 if (processed.ok())
                     m_seekTailVideoFrame = std::move(processed.value());
             }
@@ -686,7 +713,7 @@ StreamDecoder::FrameHandlerStatus DecodeWorker::handleDecodedVideoFrame(
         std::move(frame),
         { .preferNativeVideoFrames = m_config.preferNativeVideoFrames },
         m_media.hardwareDecoder.get(),
-        &m_decodeStats);
+        &m_decodePerformance.stats());
     if (!processed.ok())
     {
         emitError(processed.error());
@@ -701,19 +728,12 @@ StreamDecoder::FrameHandlerStatus DecodeWorker::handleDecodedVideoFrame(
     }
     auto pushResult = m_frames.pushVideo(std::move(processed.value()), frameMetadata());
     const auto status = handleFramePushResult(pushResult);
-    if (prerollTarget == DecodePrerollTarget::Video && isDeliveredFramePush(pushResult))
-    {
-        if (prerollDelivered)
-            *prerollDelivered = true;
+    if (!m_playing && isDeliveredFramePush(pushResult))
         return StreamDecoder::FrameHandlerStatus::Stop;
-    }
     return status;
 }
 
-StreamDecoder::FrameHandlerStatus DecodeWorker::handleDecodedAudioFrame(
-    AVFramePtr frame,
-    DecodePrerollTarget prerollTarget,
-    bool* prerollDelivered)
+StreamDecoder::FrameHandlerStatus DecodeWorker::handleDecodedAudioFrame(AVFramePtr frame)
 {
     AudioFrame audioFrame = makeAudioFrame(std::move(frame));
     const bool pendingAudioSeek = m_seekGate && m_pendingSeekTarget.has_value();
@@ -736,17 +756,42 @@ StreamDecoder::FrameHandlerStatus DecodeWorker::handleDecodedAudioFrame(
         }
         if (trimResult.status == SeekAudioTrimStatus::Invalid)
         {
+            // A video preview does not require the SDK to support this audio
+            // format. Playback still reports the unsupported trim normally.
+            if (!m_playing && m_media.videoCodecContext
+                && audioFrame.sampleFormat() == AudioSampleFormat::Unknown)
+                return StreamDecoder::FrameHandlerStatus::Continue;
             emitError(makeError(MediaErrorCode::DecodeFailed,
                                 "Failed to trim audio for accurate seek"));
             return StreamDecoder::FrameHandlerStatus::Reject;
         }
         audioFrame = std::move(trimResult.frame);
-        if (m_seekGate)
+        if (!m_playing && m_seekGate->shouldDeferPausedAudio())
         {
-            // completion 必须先于 frame push：session 建立新 generation 映射后，目标音频帧才不会被判旧。
-            m_seekGate->markAudioAccepted(audioFrame.pts());
-            emitSeekCompletedIfReady();
+            // A paused seek can only queue its first confirming audio frame.
+            // Keep the remaining target-side samples for play() without blocking
+            // the video preview on a paused output. Bound sparse-video preroll.
+            m_deferredAudioBytes += audioFrame.samples().size();
+            m_deferredAudio.push_back(std::move(audioFrame));
+            if (deferredAudioFull())
+            {
+                emitSeekFallbackCompletion();
+                return StreamDecoder::FrameHandlerStatus::Stop;
+            }
+            return StreamDecoder::FrameHandlerStatus::Continue;
         }
+    }
+
+    return publishAudioFrame(std::move(audioFrame));
+}
+
+StreamDecoder::FrameHandlerStatus DecodeWorker::publishAudioFrame(AudioFrame audioFrame)
+{
+    if (m_seekGate)
+    {
+        // completion 必须先于 frame push：session 建立新 generation 映射后，目标音频帧才不会被判旧。
+        m_seekGate->markAudioAccepted(audioFrame.pts());
+        emitSeekCompletedIfReady();
     }
     else
     {
@@ -755,35 +800,18 @@ StreamDecoder::FrameHandlerStatus DecodeWorker::handleDecodedAudioFrame(
     }
     auto pushResult = m_frames.pushAudio(std::move(audioFrame), frameMetadata());
     const auto status = handleFramePushResult(pushResult);
-    if (prerollTarget == DecodePrerollTarget::Audio && isDeliveredFramePush(pushResult))
-    {
-        if (prerollDelivered)
-            *prerollDelivered = true;
+    if (!m_playing && !m_media.videoCodecContext && isDeliveredFramePush(pushResult))
         return StreamDecoder::FrameHandlerStatus::Stop;
-    }
     return status;
 }
 
-void DecodeWorker::flushDecoders()
+bool DecodeWorker::flushDecoders()
 {
-    if (m_media.videoCodecContext)
-    {
-        (void)m_streamDecoder.flush(
-            m_media.videoCodecContext.get(),
-            m_media.formatContext->streams[m_media.videoStreamIndex]->time_base,
-            [this](AVFramePtr frame) {
-                return handleDecodedVideoFrame(std::move(frame));
-            });
-    }
-    if (m_media.audioCodecContext)
-    {
-        (void)m_streamDecoder.flush(
-            m_media.audioCodecContext.get(),
-            m_media.formatContext->streams[m_media.audioStreamIndex]->time_base,
-            [this](AVFramePtr frame) {
-                return handleDecodedAudioFrame(std::move(frame));
-            });
-    }
+    if (m_media.videoCodecContext && !decodePacket(nullptr, true))
+        return false;
+    if (m_media.audioCodecContext && !decodePacket(nullptr, false))
+        return false;
+    return true;
 }
 
 PlayerEvent DecodeWorker::makeEvent(PlayerEventPayload payload) const
@@ -809,6 +837,51 @@ void DecodeWorker::emitError(MediaError error)
     emitEvent(makeEvent(ErrorEvent { std::move(error) }));
 }
 
+void DecodeWorker::maybeEmitDecodePerformanceReport()
+{
+    std::string_view decoderName = "none";
+    if (m_media.videoCodecContext && m_media.videoCodecContext->codec
+        && m_media.videoCodecContext->codec->name) {
+        decoderName = m_media.videoCodecContext->codec->name;
+    }
+
+    auto report = m_decodePerformance.maybeCreateReport(decoderName);
+    if (!report.has_value())
+        return;
+
+    const auto pool = m_videoFrameProcessor.picturePoolStats();
+    const auto decoderPool = m_media.decoderBufferPool
+        ? m_media.decoderBufferPool->stats()
+        : DecoderBufferPoolStats {};
+    emitEvent(makeEvent(DecodePerformanceEvent {
+        .decoderName = std::move(report->decoderName),
+        .decodedVideoFrames = report->stats.decodedVideoFrames,
+        .transferAverageUs = report->transferAverageUs,
+        .transferMaxUs = report->stats.transferMaxUs,
+        .normalizeAverageUs = report->normalizeAverageUs,
+        .normalizeMaxUs = report->stats.normalizeMaxUs,
+        .framePushAverageWaitUs = report->framePushAverageWaitUs,
+        .framePushMaxWaitUs = report->stats.framePushMaxWaitUs,
+        .videoPicturePool = {
+            .acquireCount = pool.acquireCount,
+            .reuseCount = pool.reuseCount,
+            .allocationCount = pool.allocationCount,
+            .transientAllocationCount = pool.transientAllocationCount,
+            .highWatermark = pool.highWatermark,
+            .retainedCount = pool.retainedCount,
+            .inFlightCount = pool.inFlightCount,
+        },
+        .decoderBufferPool = {
+            .callbackCount = decoderPool.callbackCount,
+            .pooledFrameCount = decoderPool.pooledFrameCount,
+            .fallbackCount = decoderPool.fallbackCount,
+            .poolRebuildCount = decoderPool.poolRebuildCount,
+            .planeAcquireCount = decoderPool.planeAcquireCount,
+            .planeAllocationCount = decoderPool.planeAllocationCount,
+        },
+    }));
+}
+
 DecodeFrameMetadata DecodeWorker::frameMetadata() const
 {
     return {
@@ -820,18 +893,25 @@ DecodeFrameMetadata DecodeWorker::frameMetadata() const
 StreamDecoder::FrameHandlerStatus DecodeWorker::handleFramePushResult(DecodeFramePushResult result)
 {
     recordFramePushResult(result);
+    maybeEmitDecodePerformanceReport();
 
     switch (result.status)
     {
     case DecodeFramePushStatus::Accepted:
     case DecodeFramePushStatus::Backpressured:
-    case DecodeFramePushStatus::StaleGeneration:
         return StreamDecoder::FrameHandlerStatus::Continue;
+    case DecodeFramePushStatus::StaleGeneration:
+        // A superseded preview cannot be satisfied by more frames from this seek.
+        return m_playing ? StreamDecoder::FrameHandlerStatus::Continue
+                         : StreamDecoder::FrameHandlerStatus::Stop;
     case DecodeFramePushStatus::Cancelled:
         m_playing = false;
         return StreamDecoder::FrameHandlerStatus::Stop;
     case DecodeFramePushStatus::Closed:
-        return StreamDecoder::FrameHandlerStatus::Reject;
+        emitError(makeError(MediaErrorCode::DecodeFailed, "Frame handler rejected decoded frame"));
+        m_playing = false;
+        emitState(PlayerState::Error);
+        return StreamDecoder::FrameHandlerStatus::Stop;
     }
     return StreamDecoder::FrameHandlerStatus::Reject;
 }
@@ -840,26 +920,28 @@ void DecodeWorker::recordFramePushResult(DecodeFramePushResult result)
 {
     const auto waitUs = result.waitTime.count();
     if (waitUs > 0)
-        ++m_decodeStats.framePushWaitCount;
-    m_decodeStats.framePushWaitUs += waitUs;
-    m_decodeStats.framePushMaxWaitUs = std::max(m_decodeStats.framePushMaxWaitUs, waitUs);
+        ++m_decodePerformance.stats().framePushWaitCount;
+    m_decodePerformance.stats().framePushWaitUs += waitUs;
+    m_decodePerformance.stats().framePushMaxWaitUs = std::max(
+        m_decodePerformance.stats().framePushMaxWaitUs,
+        waitUs);
 
     switch (result.status)
     {
     case DecodeFramePushStatus::Accepted:
-        ++m_decodeStats.framePushAccepted;
+        ++m_decodePerformance.stats().framePushAccepted;
         break;
     case DecodeFramePushStatus::Backpressured:
-        ++m_decodeStats.framePushBackpressured;
+        ++m_decodePerformance.stats().framePushBackpressured;
         break;
     case DecodeFramePushStatus::StaleGeneration:
-        ++m_decodeStats.framePushStale;
+        ++m_decodePerformance.stats().framePushStale;
         break;
     case DecodeFramePushStatus::Cancelled:
-        ++m_decodeStats.framePushCancelled;
+        ++m_decodePerformance.stats().framePushCancelled;
         break;
     case DecodeFramePushStatus::Closed:
-        ++m_decodeStats.framePushClosed;
+        ++m_decodePerformance.stats().framePushClosed;
         break;
     }
 }

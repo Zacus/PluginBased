@@ -106,6 +106,10 @@ public:
     void submitStop();
     Result<void> submitSeek(std::chrono::milliseconds position);
     Result<void> submitSeek(std::chrono::milliseconds position, SeekPlaybackMode mode);
+    Result<void> submitSeek(std::chrono::milliseconds position,
+                            SeekPlaybackMode mode,
+                            SeekRequestId requestId);
+    [[nodiscard]] PlayerDiagnostics diagnostics() const;
 
 private:
     enum class CommandType {
@@ -116,17 +120,12 @@ private:
         Seek
     };
 
-    enum class DecodePrerollTarget {
-        None,
-        Audio,
-        Video
-    };
-
     struct Command {
         CommandType type = CommandType::Stop;
         std::filesystem::path path;
         std::chrono::milliseconds position { 0 };
         SeekPlaybackMode seekPlaybackMode = SeekPlaybackMode::PreservePlaybackState;
+        SeekRequestId seekRequestId = 0;
     };
 
     void run(WorkerStopToken stopToken);
@@ -137,35 +136,32 @@ private:
     void handleCommand(Command command, WorkerStopToken stopToken);
     void handleOpen(const std::filesystem::path& path);
     void decodeUntilBlocked(WorkerStopToken stopToken);
+    bool deferredAudioFull() const;
+    bool needsPlayingSeekPreroll() const;
     void decodeSeekPreroll(WorkerStopToken stopToken);
-    bool handleSeek(std::chrono::milliseconds position, bool wasPlaying);
+    bool handleSeek(std::chrono::milliseconds position,
+                    bool wasPlaying,
+                    SeekRequestId requestId);
     int seekDemuxer(std::chrono::milliseconds position);
-    void beginAccurateSeek(std::chrono::milliseconds position, bool preferAudioCompletion);
+    void beginAccurateSeek(std::chrono::milliseconds position,
+                           bool preferAudioCompletion,
+                           SeekRequestId requestId);
     void emitSeekCompletedIfReady();
     void emitSeekFallbackCompletion();
-    void emitPendingSeekFallbackCompletion();
-    void publishSeekTailVideoFrameIfAvailable();
+    bool emitPendingSeekFallbackCompletion();
     void closeMedia();
 
-    Result<void> decodePacket(AVCodecContext* codecContext,
-                              const AVPacket* packet,
-                              AVRational timeBase,
-                              bool video,
-                              DecodePrerollTarget prerollTarget = DecodePrerollTarget::None,
-                              bool* prerollDelivered = nullptr);
-    StreamDecoder::FrameHandlerStatus handleDecodedVideoFrame(
-        AVFramePtr frame,
-        DecodePrerollTarget prerollTarget = DecodePrerollTarget::None,
-        bool* prerollDelivered = nullptr);
-    StreamDecoder::FrameHandlerStatus handleDecodedAudioFrame(
-        AVFramePtr frame,
-        DecodePrerollTarget prerollTarget = DecodePrerollTarget::None,
-        bool* prerollDelivered = nullptr);
-    void flushDecoders();
+    [[nodiscard]] bool readAndDecodePacket(AVPacket* packet);
+    [[nodiscard]] bool decodePacket(const AVPacket* packet, bool video);
+    StreamDecoder::FrameHandlerStatus handleDecodedVideoFrame(AVFramePtr frame);
+    StreamDecoder::FrameHandlerStatus handleDecodedAudioFrame(AVFramePtr frame);
+    StreamDecoder::FrameHandlerStatus publishAudioFrame(AudioFrame frame);
+    [[nodiscard]] bool flushDecoders();
     PlayerEvent makeEvent(PlayerEventPayload payload) const;
     void emitEvent(PlayerEvent event);
     void emitState(PlayerState state);
     void emitError(MediaError error);
+    void maybeEmitDecodePerformanceReport();
     DecodeFrameMetadata frameMetadata() const;
     StreamDecoder::FrameHandlerStatus handleFramePushResult(DecodeFramePushResult result);
     void recordFramePushResult(DecodeFramePushResult result);
@@ -185,11 +181,15 @@ private:
     Demuxer m_demuxer;
     StreamDecoder m_streamDecoder;
     VideoFrameProcessor m_videoFrameProcessor;
-    DecodePerformanceStats m_decodeStats;
+    DecodePerformanceLogger m_decodePerformance;
     OpenedMedia m_media;
+    std::shared_ptr<DecoderBufferPool> m_decoderBufferPoolDiagnostics;
     std::optional<SeekPrerollGate> m_seekGate;
     std::optional<std::chrono::microseconds> m_pendingSeekTarget;
+    SeekRequestId m_pendingSeekRequestId = 0;
     std::optional<VideoFrame> m_seekTailVideoFrame;
+    std::deque<AudioFrame> m_deferredAudio;
+    std::size_t m_deferredAudioBytes = 0;
     std::uint64_t m_sessionId = 0;
     std::uint64_t m_generation = 0;
     bool m_hasMedia = false;

@@ -2,6 +2,8 @@
 
 #include "media_sdk/Result.h"
 #include "media_sdk/runtime/AudioOutput.h"
+#include "media_sdk/runtime/AudioTempoProcessor.h"
+#include "media_sdk/runtime/PlaybackRate.h"
 #include "media_sdk/runtime/RuntimeTypes.h"
 #include "media_sdk/runtime/VideoPresenter.h"
 
@@ -32,14 +34,17 @@ struct RuntimePlayerConfig {
     RuntimeAudioControls audioControls {};
     VideoOutputPolicy outputPolicy = VideoOutputPolicy::PreferNative;
     RuntimeSyncConfig syncConfig {};
+    // False for video-only media. No audio device or audio worker is needed.
     bool audioClockEnabled = true;
     std::chrono::microseconds maxSeekAudioGapFill { std::chrono::milliseconds(2000) };
+    double playbackRate = kDefaultPlaybackRate;
 };
 
 struct RuntimePlayerDependencies {
     IAudioOutput* audioOutput = nullptr;
     IVideoPresenter* videoPresenter = nullptr;
     IRuntimePlayerEvents* events = nullptr;
+    IAudioTempoProcessor* audioTempoProcessor = nullptr;
 };
 
 class IRuntimePlayerEvents {
@@ -70,6 +75,9 @@ public:
     void resume();
     void setAudioControls(RuntimeAudioControls controls);
     void seek(std::chrono::microseconds position);
+    [[nodiscard("rate changes can fail validation or audio tempo capability checks")]]
+    Result<void> setPlaybackRate(double playbackRate, std::chrono::microseconds position);
+    [[nodiscard]] double playbackRate() const;
     void completeSeek(SessionId sessionId, Generation generation);
     void notifyPresenterFailure(PresentStatus reason);
     void stop();

@@ -1,5 +1,45 @@
 #include "playback/PlaybackContext.h"
 
-// PlaybackContext 的实现全部在头文件内联。
-// 此 .cpp 文件存在是为了让 CMake 的 AUTOMOC 能为 QML_ELEMENT / QML_SINGLETON
-// 宏生成正确的 moc_PlaybackContext.cpp，确保 Qt 元对象系统正常工作。
+#include "playback/PlayPluginSession.h"
+
+#include <QScopedValueRollback>
+
+PlaybackContext* PlaybackContext::create(QQmlEngine*, QJSEngine*)
+{
+    auto& context = instance();
+    QQmlEngine::setObjectOwnership(&context, QQmlEngine::CppOwnership);
+    return &context;
+}
+
+PlaybackContext& PlaybackContext::instance()
+{
+    static PlaybackContext context;
+    return context;
+}
+
+PlayPluginSession* PlaybackContext::session() const
+{
+    return m_session.data();
+}
+
+bool PlaybackContext::install(PlayPluginSession* session)
+{
+    if (!session || m_clearing || session->isClosing())
+        return false;
+    if (m_session)
+        return m_session == session;
+
+    m_session = session;
+    emit sessionChanged();
+    return m_session == session && !session->isClosing();
+}
+
+void PlaybackContext::clear(PlayPluginSession* session)
+{
+    if (!session || m_session != session)
+        return;
+
+    QScopedValueRollback clearing(m_clearing, true);
+    m_session.clear();
+    emit sessionChanged();
+}

@@ -84,6 +84,12 @@ ApplicationWindow {
                     onClicked: AppController.toggleTheme()
                 }
 
+                IconButton {
+                    iconText: "ⓘ"
+                    tooltip: AppController.currentLanguage, qsTr("About")
+                    onClicked: aboutDialog.open()
+                }
+
                 // 插件状态徽章
                 Rectangle {
                     width: badgeRow.implicitWidth + 20; height: 24; radius: 12
@@ -168,11 +174,16 @@ ApplicationWindow {
         }
     }
 
+    AboutDialog {
+        id: aboutDialog
+    }
+
     // ── 插件页面（通用 Loader 容器，供 pluginCardClicked 使用）─────────────
     Component {
         id: pluginPageComponent
 
-        Item {
+        PluginPage {
+            id: pluginPage
             // 由 stack.push() 注入
             property url    pluginQmlUrl: ""
             property int    pluginIndex:  -1
@@ -180,24 +191,20 @@ ApplicationWindow {
             property string pageTitle:    AppController.currentLanguage,
                                           pluginIndex >= 0 ? PluginManager.pluginCardName(pluginIndex) : pluginTitle
 
-            Loader {
-                id: pluginLoader
-                anchors.fill: parent
-                source: pluginQmlUrl
+            source: pluginQmlUrl
 
-                onStatusChanged: {
-                    if (status === Loader.Error)
-                        AppController.logError("pluginPageComponent: failed to load " + pluginQmlUrl)
-                    else if (status === Loader.Ready)
-                        AppController.logInfo("pluginPageComponent: loaded " + pluginQmlUrl)
-                }
+            onStatusChanged: {
+                if (status === Loader.Error)
+                    AppController.logError("pluginPageComponent: failed to load " + pluginQmlUrl)
+                else if (status === Loader.Ready)
+                    AppController.logInfo("pluginPageComponent: loaded " + pluginQmlUrl)
             }
 
             // 加载中占位
             Rectangle {
                 anchors.fill: parent
                 color: ComponentTheme.surface
-                visible: pluginLoader.status === Loader.Loading
+                visible: pluginPage.status === Loader.Loading
 
                 Column {
                     anchors.centerIn: parent
@@ -216,7 +223,7 @@ ApplicationWindow {
             Rectangle {
                 anchors.fill: parent
                 color: ComponentTheme.surface
-                visible: pluginLoader.status === Loader.Error
+                visible: pluginPage.status === Loader.Error
 
                 Column {
                     anchors.centerIn: parent

@@ -4,62 +4,84 @@
 // delegates playback orchestration, A/V sync, queues, audio output, and EOF
 // semantics to media_sdk::session::PlaybackSession through SdkPlaybackAdapter.
 
-#if defined(Q_OS_APPLE)
+#if defined(Q_OS_APPLE) && !defined(PLAYPLUGIN_TEST_QT_AUDIO)
 #include "media_sdk/platform/macos/CoreAudioAudioOutput.h"
+#else
+#include "playback/QtAudioOutput.h"
 #endif
+#include "media_sdk/audio/ffmpeg/FfmpegAudioTempoProcessor.h"
+#include "media_sdk/runtime/PlaybackRate.h"
 #include "playback/QtRhiVideoPresenter.h"
-#include "video/FFmpegSurface.h"
 #include "Logger.h"
 
+#include <utility>
+
 PlaybackPipeline::PlaybackPipeline(QObject* parent)
-    : QObject(parent)
+    : PlaybackPipeline({}, parent)
 {
+}
+
+PlaybackPipeline::PlaybackPipeline(SdkPlaybackSessionFactory factory, QObject* parent)
+    : QObject(parent)
+    , m_sdkVideoPresenter(std::make_unique<QtRhiVideoPresenter>())
+    , m_factory(std::move(factory))
+{
+    connect(m_sdkVideoPresenter.get(), &QtRhiVideoPresenter::surfaceLost,
+            this, &PlaybackPipeline::surfaceLost);
+    connect(m_sdkVideoPresenter.get(), &QtRhiVideoPresenter::nativeFailure,
+            this, &PlaybackPipeline::onSurfaceNativeRenderingFailed);
 }
 
 PlaybackPipeline::~PlaybackPipeline()
 {
-    stopComponents();
+    beginClose();
+    destroySdkRuntimeChain();
 }
 
-void PlaybackPipeline::setSurface(FFmpegSurface* surface)
+void PlaybackPipeline::beginClose()
 {
-    if (m_surface) {
-        disconnect(m_surface.data(), &FFmpegSurface::nativeRenderingFailed,
-                   this, &PlaybackPipeline::onSurfaceNativeRenderingFailed);
-    }
-    destroySdkRuntimeChain();
-    m_surface = surface;
-    createSdkRuntimeChain();
-    updateNativeVideoRenderingEnabled();
+    m_sdkVideoPresenter->beginClose();
+}
+
+bool PlaybackPipeline::attachSurface(FFmpegSurface* surface)
+{
+    return m_sdkVideoPresenter->attachSurface(surface);
+}
+
+bool PlaybackPipeline::detachSurface(FFmpegSurface* surface)
+{
+    return m_sdkVideoPresenter->detachSurface(surface);
+}
+
+FFmpegSurface* PlaybackPipeline::surface() const
+{
+    return m_sdkVideoPresenter->surface();
 }
 
 void PlaybackPipeline::clearSurface()
 {
-    if (m_surface)
-        m_surface->clear();
+    m_sdkVideoPresenter->clear();
 }
 
-void PlaybackPipeline::openFile(const QUrl& url)
+bool PlaybackPipeline::hasOpenSession() const
 {
-    createSdkRuntimeChain();
-    if (m_sdkAdapter)
-        m_sdkAdapter->openFile(url);
+    return m_sdkAdapter && m_sdkAdapter->hasOpenSession();
 }
 
-void PlaybackPipeline::startRenderersForMedia(bool hasAudio,
-                                              bool hasVideo,
-                                              int sampleRate,
-                                              int channels,
-                                              quint64 channelLayoutMask,
-                                              int sampleFmt)
+bool PlaybackPipeline::openFile(const QUrl& url)
 {
-    Q_UNUSED(hasAudio);
-    Q_UNUSED(hasVideo);
-    Q_UNUSED(sampleRate);
-    Q_UNUSED(channels);
-    Q_UNUSED(channelLayoutMask);
-    Q_UNUSED(sampleFmt);
+    if (!surface()) {
+        emit errorOccurred(tr("No video surface is attached"));
+        return false;
+    }
     createSdkRuntimeChain();
+    if (!m_sdkAdapter) {
+        emit errorOccurred(tr("No playback backend is available"));
+        return false;
+    }
+    m_sdkVideoPresenter->beginMedia();
+    updateNativeVideoRenderingEnabled();
+    return m_sdkAdapter->tryOpenFile(url);
 }
 
 void PlaybackPipeline::setPaused(bool paused)
@@ -70,14 +92,26 @@ void PlaybackPipeline::setPaused(bool paused)
 
 void PlaybackPipeline::setVolume(float volume)
 {
+    m_volume = volume;
     if (m_sdkAdapter)
         m_sdkAdapter->setVolume(volume);
 }
 
 void PlaybackPipeline::setMuted(bool muted)
 {
+    m_muted = muted;
     if (m_sdkAdapter)
         m_sdkAdapter->setMuted(muted);
+}
+
+void PlaybackPipeline::setPlaybackRate(double playbackRate)
+{
+    if (m_sdkAdapter) {
+        m_sdkAdapter->setPlaybackRate(playbackRate);
+    } else if (media_sdk::runtime::isPlaybackRateSupported(playbackRate)) {
+        m_playbackRate = playbackRate;
+        emit playbackRateChanged(playbackRate);
+    }
 }
 
 void PlaybackPipeline::stopComponents()
@@ -107,6 +141,12 @@ void PlaybackPipeline::onSdkNativeRenderingFailed()
     disableNativeVideoRenderingAfterFailure(false);
 }
 
+void PlaybackPipeline::onSdkPlaybackRateChanged(double playbackRate)
+{
+    m_playbackRate = playbackRate;
+    emit playbackRateChanged(playbackRate);
+}
+
 void PlaybackPipeline::disableNativeVideoRenderingAfterFailure(bool notifySdkSession)
 {
     if (!m_nativeVideoRenderingEnabled)
@@ -124,16 +164,24 @@ void PlaybackPipeline::createSdkRuntimeChain()
     if (m_sdkAdapter)
         return;
 
-    if (!m_surface)
-        return;
+    if (m_factory) {
+        m_sdkAdapter = std::make_unique<SdkPlaybackAdapter>(
+            nullptr, m_sdkVideoPresenter.get(), nullptr, m_factory);
+    } else {
+        m_audioTempoProcessor =
+            std::make_unique<media_sdk::audio::ffmpeg::FfmpegAudioTempoProcessor>();
+#if defined(Q_OS_APPLE) && !defined(PLAYPLUGIN_TEST_QT_AUDIO)
+        m_sdkAudioOutput = std::make_unique<media_sdk::platform::macos::CoreAudioAudioOutput>();
+#else
+        m_sdkAudioOutput = std::make_unique<QtAudioOutput>();
+#endif
+        m_sdkAdapter = std::make_unique<SdkPlaybackAdapter>(
+            m_sdkAudioOutput.get(), m_sdkVideoPresenter.get(), m_audioTempoProcessor.get());
+    }
 
-#if defined(Q_OS_APPLE)
-    m_sdkAudioOutput = std::make_unique<media_sdk::platform::macos::CoreAudioAudioOutput>();
-    m_sdkVideoPresenter = std::make_unique<QtRhiVideoPresenter>(m_surface.data());
-    m_sdkAdapter = std::make_unique<SdkPlaybackAdapter>(
-        m_sdkAudioOutput.get(),
-        m_sdkVideoPresenter.get(),
-        this);
+    m_sdkAdapter->setVolume(m_volume);
+    m_sdkAdapter->setMuted(m_muted);
+    m_sdkAdapter->setPlaybackRate(m_playbackRate);
     connect(m_sdkAdapter.get(), &SdkPlaybackAdapter::mediaInfoReady,
             this, &PlaybackPipeline::mediaInfoReady);
     connect(m_sdkAdapter.get(), &SdkPlaybackAdapter::errorOccurred,
@@ -150,12 +198,8 @@ void PlaybackPipeline::createSdkRuntimeChain()
             this, &PlaybackPipeline::endOfVideo);
     connect(m_sdkAdapter.get(), &SdkPlaybackAdapter::nativeRenderingFailed,
             this, &PlaybackPipeline::onSdkNativeRenderingFailed);
-    connect(m_surface.data(), &FFmpegSurface::nativeRenderingFailed,
-            this, &PlaybackPipeline::onSurfaceNativeRenderingFailed,
-            Qt::UniqueConnection);
-#else
-    LOG_WARN("PlaybackPipeline: SDK runtime mode requires a platform audio output");
-#endif
+    connect(m_sdkAdapter.get(), &SdkPlaybackAdapter::playbackRateChanged,
+            this, &PlaybackPipeline::onSdkPlaybackRateChanged);
 }
 
 void PlaybackPipeline::destroySdkRuntimeChain()
@@ -164,23 +208,15 @@ void PlaybackPipeline::destroySdkRuntimeChain()
         m_sdkAdapter->stopDecoding();
     m_sdkAdapter.reset();
     m_sdkVideoPresenter.reset();
-#if defined(Q_OS_APPLE)
     m_sdkAudioOutput.reset();
-#endif
+    m_audioTempoProcessor.reset();
 }
 
 void PlaybackPipeline::updateNativeVideoRenderingEnabled()
 {
-    const bool enabled = m_surface && m_surface->supportsNativeVideoToolboxRendering();
-    if (m_nativeVideoRenderingEnabled == enabled) {
-        if (m_sdkAdapter)
-            m_sdkAdapter->setVideoToolboxDirectRenderingEnabled(enabled);
-        return;
-    }
-
+    const bool enabled = m_sdkVideoPresenter->capabilities().supportsVideoToolboxPixelBuffer;
     m_nativeVideoRenderingEnabled = enabled;
-    if (m_sdkAdapter)
-        m_sdkAdapter->setVideoToolboxDirectRenderingEnabled(enabled);
+    m_sdkAdapter->setVideoToolboxDirectRenderingEnabled(enabled);
     LOG_INFO("PlaybackPipeline: SDK VideoToolbox native rendering {}",
              enabled ? "enabled" : "disabled");
 }

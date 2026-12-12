@@ -2,12 +2,15 @@
 #include "Demuxer.h"
 #include "FFmpegUtils.h"
 #include "StreamDecoder.h"
+#include "VideoBurstMov.h"
+#include "media_sdk/PlayerConfig.h"
 
 #include <cassert>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <optional>
@@ -127,7 +130,61 @@ void testDemuxerOpensFileAndStreamDecoderReadsFrame()
     assert(decodedFrames > 0);
     assert(firstPts != AV_NOPTS_VALUE);
 
+    media = {};
     std::filesystem::remove(samplePath);
+}
+
+void checkVideoBurst(int frames, int fps, int width, bool expectInterleaving)
+{
+    const auto path = media_sdk::test::writeVideoBurstMov(frames, fps, width);
+    media_sdk::Demuxer demuxer;
+    auto opened = demuxer.open(path);
+    assert(opened.ok());
+    auto& media = opened.value();
+    assert(media.audioStreamIndex >= 0 && media.videoStreamIndex >= 0);
+    auto packet = media_sdk::makePacket();
+    int videoCount = 0;
+    int audioSamples = 0;
+    int result = 0;
+    while ((result = media.readPacket(packet.get())) >= 0) {
+        if (packet->stream_index == media.videoStreamIndex) {
+            assert(packet->data[0] == static_cast<std::uint8_t>(videoCount));
+            // Eight video slots cannot absorb a 16-frame burst before the audio clock advances.
+            if (expectInterleaving)
+                assert(videoCount * 8000 / fps <= audioSamples);
+            ++videoCount;
+        } else {
+            assert(packet->stream_index == media.audioStreamIndex);
+            assert(packet->dts == audioSamples);
+            audioSamples += packet->size / 2;
+        }
+        av_packet_unref(packet.get());
+    }
+    assert(result == AVERROR_EOF && videoCount == 2 * frames);
+    assert(audioSamples == videoCount * 8000 / fps);
+
+    for (int i = 0; i < 2; ++i) {
+        assert(av_seek_frame(media.formatContext.get(), media.videoStreamIndex, 0,
+                             AVSEEK_FLAG_BACKWARD) >= 0);
+        media.clearReadAhead();
+        assert(media.readPacket(packet.get()) >= 0);
+        assert(packet->dts == 0);
+        av_packet_unref(packet.get());
+        assert(media.readPacket(packet.get()) >= 0);
+        if (expectInterleaving)
+            assert(packet->dts == 0);
+        av_packet_unref(packet.get());
+    }
+    media = {};
+    std::filesystem::remove(path);
+}
+
+void testInterleavingPreservesPacketOrder()
+{
+    checkVideoBurst(16, 25, 16, true);
+    // When the packet count or byte budget runs out, still deliver all packets in stream order.
+    checkVideoBurst(160, 200, 16, false);
+    checkVideoBurst(16, 25, 512, false);
 }
 
 void testDemuxerReportsMissingFile()
@@ -137,6 +194,58 @@ void testDemuxerReportsMissingFile()
     assert(!opened.ok());
     assert(opened.error().code == media_sdk::MediaErrorCode::OpenFailed);
     assert(!opened.error().message.empty());
+}
+
+void testOpenedMediaMovesAndClosesCodecBeforeDecoderPool()
+{
+    const AVCodec* codec = avcodec_find_decoder(AV_CODEC_ID_H264);
+    assert(codec);
+    media_sdk::OpenedMedia media;
+    media.videoCodecContext.reset(avcodec_alloc_context3(codec));
+    assert(media.videoCodecContext);
+    media.videoCodecContext->codec_type = AVMEDIA_TYPE_VIDEO;
+    media.videoCodecContext->codec_id = AV_CODEC_ID_H264;
+    media.videoCodecContext->pix_fmt = AV_PIX_FMT_YUV420P;
+    media.videoCodecContext->width = 64;
+    media.videoCodecContext->height = 48;
+    media.videoCodecContext->thread_count = 4;
+    media.videoCodecContext->thread_type = FF_THREAD_FRAME;
+    media.decoderBufferPool = std::make_shared<media_sdk::DecoderBufferPool>();
+    assert(media.decoderBufferPool->attach(media.videoCodecContext.get()));
+    assert(avcodec_open2(
+        media.videoCodecContext.get(),
+        media.videoCodecContext->codec,
+        nullptr) == 0);
+
+    auto frame = media_sdk::makeFrame();
+    assert(frame);
+    frame->format = AV_PIX_FMT_YUV420P;
+    frame->width = 64;
+    frame->height = 48;
+    assert(media.videoCodecContext->get_buffer2(
+        media.videoCodecContext.get(), frame.get(), AV_GET_BUFFER_FLAG_REF) == 0);
+    frame->data[0][0] = 0x4a;
+
+    auto diagnosticsLease = media.decoderBufferPool;
+    media_sdk::OpenedMedia moved(std::move(media));
+    assert(moved.decoderBufferPool == diagnosticsLease);
+    media_sdk::OpenedMedia assigned;
+    assigned = std::move(moved);
+    assert(assigned.decoderBufferPool == diagnosticsLease);
+    assigned = {};
+
+    assert(frame->data[0][0] == 0x4a);
+    assert(diagnosticsLease->stats().pooledFrameCount == 1);
+}
+
+void testDecoderBufferPoolPolicyDefaultsToEnabled()
+{
+    assert(media_sdk::PlayerConfig {}.enableDecoderBufferPool);
+    assert(media_sdk::DemuxerOptions {}.enableDecoderBufferPool);
+
+    media_sdk::PlayerConfig disabled;
+    disabled.enableDecoderBufferPool = false;
+    assert(!disabled.enableDecoderBufferPool);
 }
 
 void testDecodePerformanceCreatesThrottledReportWithoutQt()
@@ -150,6 +259,12 @@ void testDecodePerformanceCreatesThrottledReportWithoutQt()
     stats.transferTotalUs = 300;
     stats.transferMaxUs = 200;
     stats.normalizedVideoFrames = 3;
+    stats.videoPicturePoolAcquireCount = 8;
+    stats.videoPicturePoolReuseCount = 5;
+    stats.videoPicturePoolAllocationCount = 3;
+    stats.videoPicturePoolHighWatermark = 2;
+    stats.videoPicturePoolRetainedCount = 3;
+    stats.videoPicturePoolInFlightCount = 1;
     stats.normalizeTotalUs = 600;
     stats.normalizeMaxUs = 250;
     stats.framePushAccepted = 5;
@@ -174,10 +289,17 @@ void testDecodePerformanceCreatesThrottledReportWithoutQt()
     assert(report->stats.framePushMaxWaitUs == 60);
     assert(report->transferAverageUs == 150);
     assert(report->normalizeAverageUs == 200);
+    assert(report->stats.videoPicturePoolAcquireCount == 8);
+    assert(report->stats.videoPicturePoolReuseCount == 5);
+    assert(report->stats.videoPicturePoolAllocationCount == 3);
+    assert(report->stats.videoPicturePoolHighWatermark == 2);
+    assert(report->stats.videoPicturePoolRetainedCount == 3);
+    assert(report->stats.videoPicturePoolInFlightCount == 1);
     assert(report->sourcePixelFormatName == "yuv420p");
     assert(report->cpuPixelFormatName == "rgb24");
     assert(logger.stats().decodedVideoFrames == 0);
     assert(logger.stats().framePushAccepted == 0);
+    assert(logger.stats().videoPicturePoolAcquireCount == 0);
 }
 
 void testDecodePerformanceReportsFramePushOnlyActivity()
@@ -202,7 +324,10 @@ void testDecodePerformanceReportsFramePushOnlyActivity()
 int main()
 {
     testDemuxerOpensFileAndStreamDecoderReadsFrame();
+    testInterleavingPreservesPacketOrder();
     testDemuxerReportsMissingFile();
+    testOpenedMediaMovesAndClosesCodecBeforeDecoderPool();
+    testDecoderBufferPoolPolicyDefaultsToEnabled();
     testDecodePerformanceCreatesThrottledReportWithoutQt();
     testDecodePerformanceReportsFramePushOnlyActivity();
     return 0;

@@ -1,8 +1,10 @@
 #include "playback/SdkPlaybackAdapter.h"
 
 #include "Logger.h"
+#include "media_sdk/runtime/PlaybackRate.h"
 
 #include <QMetaObject>
+#include <QPointer>
 #include <QThread>
 
 extern "C" {
@@ -20,9 +22,12 @@ namespace {
 
 std::filesystem::path pathFromUrl(const QUrl& url)
 {
-    return url.isLocalFile()
-        ? std::filesystem::path(url.toLocalFile().toStdString())
-        : std::filesystem::path(url.toString().toStdString());
+    const auto path = url.isLocalFile() ? url.toLocalFile() : url.toString();
+#if defined(Q_OS_WIN)
+    return std::filesystem::path(path.toStdWString());
+#else
+    return std::filesystem::path(path.toStdString());
+#endif
 }
 
 qint64 toMilliseconds(std::chrono::milliseconds value)
@@ -64,7 +69,7 @@ public:
 
 private:
     SdkPlaybackAdapter& m_adapter;
-    std::uint64_t m_eventSerial = 0;
+    const std::uint64_t m_eventSerial;
 };
 
 namespace {
@@ -103,6 +108,16 @@ public:
         return m_session.seek(position, mode);
     }
 
+    media_sdk::Result<void> setPlaybackRate(double playbackRate) override
+    {
+        return m_session.setPlaybackRate(playbackRate);
+    }
+
+    double playbackRate() const override
+    {
+        return m_session.playbackRate();
+    }
+
     void setAudioControls(media_sdk::runtime::RuntimeAudioControls controls) override
     {
         m_session.setAudioControls(controls);
@@ -135,19 +150,27 @@ SdkPlaybackSessionFactory defaultSessionFactory()
 SdkPlaybackAdapter::SdkPlaybackAdapter(
     media_sdk::runtime::IAudioOutput* audioOutput,
     media_sdk::runtime::IVideoPresenter* videoPresenter,
+    media_sdk::runtime::IAudioTempoProcessor* audioTempoProcessor,
     QObject* parent)
-    : SdkPlaybackAdapter(audioOutput, videoPresenter, defaultSessionFactory(), parent)
+    : SdkPlaybackAdapter(
+          audioOutput,
+          videoPresenter,
+          audioTempoProcessor,
+          defaultSessionFactory(),
+          parent)
 {
 }
 
 SdkPlaybackAdapter::SdkPlaybackAdapter(
     media_sdk::runtime::IAudioOutput* audioOutput,
     media_sdk::runtime::IVideoPresenter* videoPresenter,
+    media_sdk::runtime::IAudioTempoProcessor* audioTempoProcessor,
     SdkPlaybackSessionFactory sessionFactory,
     QObject* parent)
     : QObject(parent)
     , m_audioOutput(audioOutput)
     , m_videoPresenter(videoPresenter)
+    , m_audioTempoProcessor(audioTempoProcessor)
     , m_sessionFactory(std::move(sessionFactory))
 {
 }
@@ -168,44 +191,60 @@ void SdkPlaybackAdapter::openFile(const QUrl& url)
         return;
     }
 
-    stopDecoding();
+    (void)tryOpenFile(url);
+}
 
-    std::unique_ptr<SessionEventBridge> eventBridge;
+bool SdkPlaybackAdapter::tryOpenFile(const QUrl& url)
+{
+    if (!isObjectThread(*this))
+        return false;
+
+    stopDecoding();
     std::uint64_t eventSerial = 0;
     {
         std::lock_guard lock(m_mutex);
         m_paused = false;
         eventSerial = ++m_eventSerial;
-        eventBridge = std::make_unique<SessionEventBridge>(*this, eventSerial);
     }
 
+    auto eventBridge = std::make_unique<SessionEventBridge>(*this, eventSerial);
     const auto dependencies = media_sdk::session::PlaybackSessionDependencies {
         .audioOutput = m_audioOutput,
         .videoPresenter = m_videoPresenter,
         .events = eventBridge.get(),
+        .audioTempoProcessor = m_audioTempoProcessor,
     };
     auto session = m_sessionFactory
         ? m_sessionFactory(sessionConfig(), dependencies)
         : nullptr;
     if (!session) {
         emit errorOccurred(QStringLiteral("SdkPlaybackAdapter session factory returned null"));
-        return;
+        return false;
     }
 
     const auto path = pathFromUrl(url);
     const auto result = session->open(path);
     if (!result.ok()) {
+        session.reset();
         emit errorOccurred(QString::fromStdString(result.error().message));
-        return;
+        return false;
     }
 
     {
         std::lock_guard lock(m_mutex);
+        if (eventSerial != m_eventSerial)
+            return false;
         m_session = std::move(session);
         m_sessionEventBridge = std::move(eventBridge);
     }
 
     m_session->play();
+    return true;
+}
+
+bool SdkPlaybackAdapter::hasOpenSession() const
+{
+    return isObjectThread(*this) && m_session != nullptr;
 }
 
 void SdkPlaybackAdapter::setPaused(bool paused)
@@ -243,25 +282,25 @@ void SdkPlaybackAdapter::seek(qint64 positionMs, int generation, bool resumeAfte
         return;
     }
 
-    ISdkPlaybackSession* session = nullptr;
+    const auto position = std::chrono::milliseconds(positionMs);
     {
         std::lock_guard lock(m_mutex);
-        session = m_session.get();
-        if (session) {
-            m_pendingSeekRequests.push(std::chrono::milliseconds(positionMs), generation);
-        }
+        if (!m_session || m_rateChangePending)
+            return;
+        m_lastDiscontinuity = ++m_commandSerial;
+        m_pendingSeek = PendingSeek { position, generation };
     }
-    if (!session)
-        return;
 
-    const auto mode = resumeAfterSeek
+    // The SDK may already have drained while its EOF is still queued in Qt.
+    // A seek supersedes that EOF, so carry the current play intent with it.
+    const auto mode = (resumeAfterSeek || !m_paused)
         ? media_sdk::SeekPlaybackMode::ResumePlayback
         : media_sdk::SeekPlaybackMode::PreservePlaybackState;
-    const auto result = session->seek(std::chrono::milliseconds(positionMs), mode);
+    const auto result = m_session->seek(position, mode);
     if (!result.ok()) {
         {
             std::lock_guard lock(m_mutex);
-            m_pendingSeekRequests.takeForCompletedPosition(std::chrono::milliseconds(positionMs));
+            m_pendingSeek.reset();
         }
         emit errorOccurred(QString::fromStdString(result.error().message));
         return;
@@ -280,7 +319,7 @@ void SdkPlaybackAdapter::stopDecoding()
                                   [this]() {
                                       stopDecoding();
                                   },
-                                  Qt::BlockingQueuedConnection);
+                                  Qt::QueuedConnection);
         return;
     }
 
@@ -289,7 +328,8 @@ void SdkPlaybackAdapter::stopDecoding()
     {
         std::lock_guard lock(m_mutex);
         ++m_eventSerial;
-        m_pendingSeekRequests.clear();
+        m_pendingSeek.reset();
+        m_rateChangePending = false;
         session = std::move(m_session);
         eventBridge = std::move(m_sessionEventBridge);
     }
@@ -390,15 +430,142 @@ void SdkPlaybackAdapter::setMuted(bool muted)
         session->setAudioControls(controls);
 }
 
+void SdkPlaybackAdapter::setPlaybackRate(double playbackRate)
+{
+    if (!isObjectThread(*this)) {
+        QMetaObject::invokeMethod(this,
+                                  [this, playbackRate]() {
+                                      setPlaybackRate(playbackRate);
+                                  },
+                                  Qt::QueuedConnection);
+        return;
+    }
+
+    if (!media_sdk::runtime::isPlaybackRateSupported(playbackRate)) {
+        reportRateFailure(QStringLiteral("Playback rate must be between 0.5x and 2.0x"));
+        return;
+    }
+
+    ISdkPlaybackSession* session = nullptr;
+    {
+        std::lock_guard lock(m_mutex);
+        if (m_rateChangePending || m_pendingSeek)
+            return;
+        if (media_sdk::runtime::playbackRatesEqual(
+                playbackRate,
+                m_confirmedPlaybackRate)) {
+            return;
+        }
+        session = m_session.get();
+        if (session) {
+            ++m_commandSerial;
+            m_rateChangePending = true;
+        } else {
+            m_confirmedPlaybackRate = playbackRate;
+        }
+    }
+
+    if (!session) {
+        emit playbackRateChanged(playbackRate);
+        return;
+    }
+
+    const auto before = session->timeline();
+    const auto result = session->setPlaybackRate(playbackRate);
+    const auto after = session->timeline();
+    if (before.sessionId != after.sessionId || before.generation != after.generation) {
+        std::lock_guard lock(m_mutex);
+        m_lastDiscontinuity = m_commandSerial;
+    }
+    if (!result.ok()) {
+        // A rejected rate keeps the old clock. A failed seek after a timeline
+        // change stops PlaybackSession and invalidates its runtime instead.
+        const bool stopped = after.sessionId == 0;
+        reportRateFailure(QString::fromStdString(result.error().message), stopped);
+    }
+}
+
+double SdkPlaybackAdapter::playbackRate() const
+{
+    std::lock_guard lock(m_mutex);
+    return m_confirmedPlaybackRate;
+}
+
+SdkPlaybackAdapter::CommandSnapshot SdkPlaybackAdapter::snapshotCommand(
+    std::uint64_t eventSerial,
+    const media_sdk::SeekCompletedEvent* completion) const
+{
+    std::lock_guard lock(m_mutex);
+    std::optional<int> generation;
+    if (m_pendingSeek && (!completion || completion->requestedPosition == m_pendingSeek->requestedPosition))
+        generation = m_pendingSeek->generation;
+    return { eventSerial, m_commandSerial, generation, m_rateChangePending };
+}
+
+bool SdkPlaybackAdapter::acceptsCommand(const CommandSnapshot& command) const
+{
+    std::lock_guard lock(m_mutex);
+    return m_session && command.eventSerial == m_eventSerial
+        && command.commandSerial == m_commandSerial;
+}
+
+bool SdkPlaybackAdapter::acceptsEof(const CommandSnapshot& command) const
+{
+    std::lock_guard lock(m_mutex);
+    return m_session && command.eventSerial == m_eventSerial
+        && command.commandSerial >= m_lastDiscontinuity;
+}
+
+void SdkPlaybackAdapter::finishSeek(const CommandSnapshot& command)
+{
+    {
+        std::lock_guard lock(m_mutex);
+        if (!m_pendingSeek || command.seekGeneration != m_pendingSeek->generation)
+            return;
+        m_pendingSeek.reset();
+    }
+    const auto serial = static_cast<int>(m_session->timeline().generation);
+    emit seekCompleted(*command.seekGeneration, serial);
+}
+
+void SdkPlaybackAdapter::finishRateChange(double playbackRate)
+{
+    if (!media_sdk::runtime::isPlaybackRateSupported(playbackRate)) {
+        reportRateFailure(QStringLiteral("SDK returned an invalid playback rate"));
+        return;
+    }
+    {
+        std::lock_guard lock(m_mutex);
+        m_rateChangePending = false;
+        m_confirmedPlaybackRate = playbackRate;
+    }
+    emit playbackRateChanged(playbackRate);
+}
+
+void SdkPlaybackAdapter::reportRateFailure(const QString& message, bool fatal)
+{
+    std::uint64_t eventSerial = 0;
+    double confirmedRate = 0.0;
+    {
+        std::lock_guard lock(m_mutex);
+        m_rateChangePending = false;
+        confirmedRate = m_confirmedPlaybackRate;
+        eventSerial = m_eventSerial;
+    }
+    QPointer<SdkPlaybackAdapter> guard(this);
+    emit playbackRateChanged(confirmedRate);
+    if (guard && eventSerial == m_eventSerial)
+        emit errorOccurred(message, fatal);
+}
+
 void SdkPlaybackAdapter::postSessionEvent(const media_sdk::PlayerEvent& event,
                                           std::uint64_t eventSerial)
 {
-    auto eventCopy = std::make_shared<media_sdk::PlayerEvent>(event);
-    QMetaObject::invokeMethod(this,
-                              [this, eventCopy, eventSerial]() {
-                                  handleSessionEvent(*eventCopy, eventSerial);
-                              },
-                              Qt::QueuedConnection);
+    const auto* completion = std::get_if<media_sdk::SeekCompletedEvent>(&event.payload);
+    const auto command = snapshotCommand(eventSerial, completion);
+    QMetaObject::invokeMethod(this, [this, event, command] {
+        handleSessionEvent(event, command);
+    }, Qt::QueuedConnection);
 }
 
 void SdkPlaybackAdapter::postRuntimeDiagnostics(
@@ -414,18 +581,17 @@ void SdkPlaybackAdapter::postRuntimeDiagnostics(
 
 void SdkPlaybackAdapter::postNativeRenderingFailed(std::uint64_t eventSerial)
 {
-    QMetaObject::invokeMethod(this,
-                              [this, eventSerial]() {
-                                  handleNativeRenderingFailed(eventSerial);
-                              },
-                              Qt::QueuedConnection);
+    const auto command = snapshotCommand(eventSerial);
+    QMetaObject::invokeMethod(this, [this, command] {
+        handleNativeRenderingFailed(command);
+    }, Qt::QueuedConnection);
 }
 
 void SdkPlaybackAdapter::handleSessionEvent(
-    media_sdk::PlayerEvent event,
-    std::uint64_t eventSerial)
+    const media_sdk::PlayerEvent& event,
+    const CommandSnapshot& command)
 {
-    if (!acceptsEventSerial(eventSerial))
+    if (!acceptsEventSerial(command.eventSerial))
         return;
 
     if (const auto* payload = std::get_if<media_sdk::MediaInfoEvent>(&event.payload)) {
@@ -442,35 +608,75 @@ void SdkPlaybackAdapter::handleSessionEvent(
     }
 
     if (const auto* payload = std::get_if<media_sdk::ErrorEvent>(&event.payload)) {
-        emit errorOccurred(QString::fromStdString(payload->error.message));
+        const auto message = QString::fromStdString(payload->error.message);
+        if (m_rateChangePending)
+            reportRateFailure(message, true);
+        else
+            emit errorOccurred(message);
         return;
     }
 
-    if (const auto* payload = std::get_if<media_sdk::SeekCompletedEvent>(&event.payload)) {
-        std::optional<int> qtGeneration;
-        {
-            std::lock_guard lock(m_mutex);
-            qtGeneration = m_pendingSeekRequests.takeForCompletedPosition(payload->position);
+    if (const auto* payload = std::get_if<media_sdk::DecodePerformanceEvent>(&event.payload)) {
+        const auto& pool = payload->videoPicturePool;
+        const auto& decoderPool = payload->decoderBufferPool;
+        LOG_INFO("PlayPerf: decoder={} decoded={} transfer_avg={}us transfer_max={}us "
+                 "normalize_avg={}us normalize_max={}us push_wait_avg={}us push_wait_max={}us",
+                 payload->decoderName,
+                 payload->decodedVideoFrames,
+                 payload->transferAverageUs,
+                 payload->transferMaxUs,
+                 payload->normalizeAverageUs,
+                 payload->normalizeMaxUs,
+                 payload->framePushAverageWaitUs,
+                 payload->framePushMaxWaitUs);
+        if (pool.acquireCount > 0) {
+            LOG_INFO("PlayPerf: pool acquire={} reuse={} alloc={} transient={} "
+                     "high={} retained={} inflight={}",
+                     pool.acquireCount,
+                     pool.reuseCount,
+                     pool.allocationCount,
+                     pool.transientAllocationCount,
+                     pool.highWatermark,
+                     pool.retainedCount,
+                     pool.inFlightCount);
         }
-        if (!qtGeneration) {
-            LOG_DEBUG("SdkPlaybackAdapter: ignored unmapped seek completion");
-            return;
+        if (decoderPool.callbackCount > 0) {
+            LOG_INFO("PlayPerf: decoder_pool callback={} pooled={} fallback={} rebuild={} "
+                     "plane_acquire={} plane_alloc={}",
+                     decoderPool.callbackCount,
+                     decoderPool.pooledFrameCount,
+                     decoderPool.fallbackCount,
+                     decoderPool.poolRebuildCount,
+                     decoderPool.planeAcquireCount,
+                     decoderPool.planeAllocationCount);
         }
-
-        int serial = 0;
-        {
-            std::lock_guard lock(m_mutex);
-            if (m_session)
-                serial = static_cast<int>(m_session->timeline().generation);
-        }
-        emit seekCompleted(*qtGeneration, serial);
         return;
     }
 
     if (std::holds_alternative<media_sdk::EndOfFileEvent>(event.payload)) {
+        if (!acceptsEof(command))
+            return;
+        QPointer<SdkPlaybackAdapter> guard(this);
         emit endOfFile();
+        if (!guard || !acceptsEof(command))
+            return;
         emit endOfAudio();
-        emit endOfVideo();
+        if (guard && acceptsEof(command))
+            emit endOfVideo();
+        return;
+    }
+
+    if (!acceptsCommand(command))
+        return;
+
+    if (const auto* payload = std::get_if<media_sdk::PlaybackRateChangedEvent>(&event.payload)) {
+        if (command.rateChangePending && m_rateChangePending)
+            finishRateChange(payload->playbackRate);
+        return;
+    }
+
+    if (std::holds_alternative<media_sdk::SeekCompletedEvent>(event.payload)) {
+        finishSeek(command);
         return;
     }
 
@@ -500,25 +706,63 @@ void SdkPlaybackAdapter::handleRuntimeDiagnostics(
              diagnostics.eofAccepted,
              diagnostics.eofPresented,
              diagnostics.queueAbortCount);
+
+    const bool hasPicturePoolActivity = diagnostics.videoPicturePoolAcquireCount > 0
+        || diagnostics.videoPicturePoolReuseCount > 0
+        || diagnostics.videoPicturePoolAllocationCount > 0
+        || diagnostics.videoPicturePoolTransientAllocationCount > 0;
+    if (hasPicturePoolActivity) {
+        LOG_INFO("PlayPerf: pool acquire={} reuse={} alloc={} transient={} "
+                 "high={} retained={} inflight={}",
+                 diagnostics.videoPicturePoolAcquireCount,
+                 diagnostics.videoPicturePoolReuseCount,
+                 diagnostics.videoPicturePoolAllocationCount,
+                 diagnostics.videoPicturePoolTransientAllocationCount,
+                 diagnostics.videoPicturePoolHighWatermark,
+                 diagnostics.videoPicturePoolRetainedCount,
+                 diagnostics.videoPicturePoolInFlightCount);
+    }
+    if (diagnostics.decoderBufferPoolCallbackCount > 0) {
+        LOG_INFO("PlayPerf: decoder_pool callback={} pooled={} fallback={} rebuild={} "
+                 "plane_acquire={} plane_alloc={}",
+                 diagnostics.decoderBufferPoolCallbackCount,
+                 diagnostics.decoderBufferPoolPooledFrameCount,
+                 diagnostics.decoderBufferPoolFallbackCount,
+                 diagnostics.decoderBufferPoolRebuildCount,
+                 diagnostics.decoderBufferPoolPlaneAcquireCount,
+                 diagnostics.decoderBufferPoolPlaneAllocationCount);
+    }
 }
 
-void SdkPlaybackAdapter::handleNativeRenderingFailed(std::uint64_t eventSerial)
+void SdkPlaybackAdapter::handleNativeRenderingFailed(const CommandSnapshot& command)
 {
-    if (!acceptsEventSerial(eventSerial))
+    if (!acceptsEventSerial(command.eventSerial))
         return;
+
+    // CPU fallback belongs to the media. Only the command it superseded may
+    // be released, including when a direct signal handler issues a new seek.
+    QPointer<SdkPlaybackAdapter> guard(this);
     emit nativeRenderingFailed();
+    if (!guard || !acceptsCommand(command))
+        return;
+    if (command.seekGeneration)
+        finishSeek(command);
+    else if (command.rateChangePending && m_rateChangePending)
+        finishRateChange(m_session->playbackRate());
 }
 
 media_sdk::session::PlaybackSessionConfig SdkPlaybackAdapter::sessionConfig() const
 {
     std::lock_guard lock(m_mutex);
     media_sdk::session::PlaybackSessionConfig config;
+    config.core.enableDecoderBufferPool = true;
     config.core.preferNativeVideoFrames = m_directNativeVideoEnabled;
     config.preferNativeVideoFrames = m_directNativeVideoEnabled;
     config.runtime.audioControls = {
         .volume = m_volume,
         .muted = m_muted,
     };
+    config.runtime.playbackRate = m_confirmedPlaybackRate;
     return config;
 }
 

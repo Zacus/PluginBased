@@ -144,6 +144,12 @@ public:
         return m_completionSent;
     }
 
+    [[nodiscard]] bool shouldDeferPausedAudio() const
+    {
+        // A playing seek may still confirm on its first audio frame after a pause.
+        return m_config.hasVideo && (!m_config.preferAudioCompletion || m_audioReady);
+    }
+
     [[nodiscard]] bool allowsVideoTailFallback() const
     {
         return m_config.allowVideoTailFallback;

@@ -14,8 +14,12 @@ Rectangle {
     property real duration: 0
     property real volume: 1.0
     property bool muted: false
+    property real playbackRate: 1.0
+    property bool playbackRateChangePending: false
+    property bool canChangeRate: false
     property bool playlistOpen: false
     readonly property bool showPlaylistButton: true
+    property bool canSeekForward: false
 
     signal playPauseRequested()
     signal stopRequested()
@@ -25,6 +29,8 @@ Rectangle {
     signal openRequested()
     signal previousRequested()
     signal nextRequested()
+    signal forwardRequested()
+    signal playbackRateRequested(real playbackRate)
     signal playlistRequested()
 
     Rectangle {
@@ -56,14 +62,23 @@ Rectangle {
 
             Slider {
                 id: seekBar
+                objectName: "seekBar"
+                property bool dragging: false
                 Layout.fillWidth: true
                 from: 0.0
                 to: 1.0
                 value: seekBar.pressed ? seekBar.value
                                       : (root.duration > 0 ? root.position / root.duration : 0)
-                enabled: root.duration > 0
+                enabled: root.duration > 0 && !root.playbackRateChangePending
+                onEnabledChanged: if (!enabled) dragging = false
                 onPressedChanged: {
-                    if (!pressed && root.duration > 0)
+                    if (pressed) {
+                        dragging = enabled
+                        return
+                    }
+                    const commit = dragging && enabled && root.duration > 0
+                    dragging = false
+                    if (commit)
                         root.seekRequested(value * root.duration)
                 }
 
@@ -122,8 +137,73 @@ Rectangle {
                 onClicked: root.playPauseRequested()
             }
 
+            IconButton {
+                iconText: "⏩"
+                tooltip: qsTr("Forward 3 seconds")
+                fontSize: 15
+                enabled: root.canSeekForward && !root.playbackRateChangePending
+                onClicked: root.forwardRequested()
+            }
+
             IconButton { iconText: "⏹"; tooltip: qsTr("Stop"); fontSize: 15; onClicked: root.stopRequested() }
             IconButton { iconText: "⏭"; tooltip: qsTr("Next"); fontSize: 15; onClicked: root.nextRequested() }
+
+            ComboBox {
+                id: rateSelector
+                Layout.preferredWidth: 76
+                Layout.minimumWidth: 76
+                Layout.preferredHeight: 28
+                popupMinimumWidth: 112
+                model: [
+                    { text: "0.5x", value: 0.5 },
+                    { text: "0.75x", value: 0.75 },
+                    { text: "1.0x", value: 1.0 },
+                    { text: "1.25x", value: 1.25 },
+                    { text: "1.5x", value: 1.5 },
+                    { text: "2.0x", value: 2.0 }
+                ]
+                textRole: "text"
+                valueRole: "value"
+                enabled: root.canChangeRate
+                opacity: enabled ? 1.0 : 0.55
+                onEnabledChanged: if (!enabled && popup.visible) popup.close()
+                onActivated: {
+                    if (enabled)
+                        root.playbackRateRequested(currentValue)
+                    currentIndex = root.playbackRateIndex(root.playbackRate)
+                }
+                Component.onCompleted: currentIndex = root.playbackRateIndex(root.playbackRate)
+
+                contentItem: Text {
+                    leftPadding: 0
+                    rightPadding: 0
+                    text: rateSelector.displayText
+                    color: ComponentTheme.textPrimary
+                    font.pixelSize: 12
+                    verticalAlignment: Text.AlignVCenter
+                }
+
+                indicator: Text {
+                    x: rateSelector.width - width - 8
+                    y: (rateSelector.height - height) / 2
+                    text: "▾"
+                    color: ComponentTheme.textSecondary
+                    font.pixelSize: 11
+                }
+
+                background: Rectangle {
+                    radius: 4
+                    color: rateSelector.hovered
+                           ? ComponentTheme.surfaceHover
+                           : ComponentTheme.surface
+                    border.color: rateSelector.activeFocus
+                                  ? ComponentTheme.accent
+                                  : ComponentTheme.separator
+                }
+
+                ToolTip.visible: hovered
+                ToolTip.text: qsTr("Playback speed")
+            }
 
             Item { Layout.fillWidth: true }
 
@@ -136,12 +216,17 @@ Rectangle {
 
             Slider {
                 id: volumeSlider
+                objectName: "volumeSlider"
                 from: 0.0
                 to: 1.0
                 value: root.muted ? 0 : root.volume
                 Layout.preferredWidth: 96
                 Layout.alignment: Qt.AlignVCenter
-                onMoved: root.volumeRequested(value)
+                // 辅助功能直接设置 value，静音时显示的 0 不能覆盖已保存音量。
+                onValueChanged: {
+                    if (enabled && !root.muted && Math.abs(value - root.volume) > 0.000001)
+                        root.volumeRequested(value)
+                }
 
                 background: Rectangle {
                     x: volumeSlider.leftPadding
@@ -178,6 +263,16 @@ Rectangle {
                 onClicked: root.playlistRequested()
             }
         }
+    }
+
+    onPlaybackRateChanged: rateSelector.currentIndex = playbackRateIndex(playbackRate)
+
+    function playbackRateIndex(rate) {
+        for (let i = 0; i < rateSelector.model.length; ++i) {
+            if (Math.abs(rateSelector.model[i].value - rate) < 0.0001)
+                return i
+        }
+        return 2
     }
 
     function formatTime(ms) {

@@ -1,0 +1,297 @@
+{
+  "allocation_profile": {
+    "decoder_allocator_allocation_percent": null,
+    "decoder_allocator_allocation_percent_semantics": "unavailable",
+    "decoder_allocator_cpu_percent": 4.044216770018873,
+    "decoder_allocator_cpu_percent_semantics": "conservative_upper_bound_max",
+    "evidence": {
+      "benchmark_result_sha256": {
+        "benchmark_artifacts/profiles/current-time-3run/time-profile-run-01-benchmark.json": "ae023b0644dd545f1a2facbfb79468bd7a20b8d94109789ae86f8540838c7cfd",
+        "benchmark_artifacts/profiles/current-time-3run/time-profile-run-02-benchmark.json": "de6b42a50c6e848197b1ecc37b40aa018d9359e7e6051bed3ab14177ab377c5e",
+        "benchmark_artifacts/profiles/current-time-3run/time-profile-run-03-benchmark.json": "d07acd649def10e64e0fb9e8469b0e01f34cf0b1cab16c83e46e3ce66a3ea328"
+      },
+      "benchmark_results": [
+        "benchmark_artifacts/profiles/current-time-3run/time-profile-run-01-benchmark.json",
+        "benchmark_artifacts/profiles/current-time-3run/time-profile-run-02-benchmark.json",
+        "benchmark_artifacts/profiles/current-time-3run/time-profile-run-03-benchmark.json"
+      ],
+      "media": "benchmark_media/bbb-4k60-hevc-main10.mp4",
+      "media_sha256": "456cdf865a5416a7661bdece55c47b67f85ebff0287595bf9af34211972e4b43",
+      "runner": "MediaSdkRealtimeVideoBenchmark",
+      "runner_sha256": "7fb4944412992de872e5af04659b67064ba3dc23d7a3403df216293667b001db",
+      "time_profile_traces": [
+        "benchmark_artifacts/profiles/current-time-3run/time-profile-run-01.trace",
+        "benchmark_artifacts/profiles/current-time-3run/time-profile-run-02.trace",
+        "benchmark_artifacts/profiles/current-time-3run/time-profile-run-03.trace"
+      ]
+    },
+    "schema_version": 1,
+    "time_profile": {
+      "conservative_upper_bound_cpu_percent_max": 4.044216770018873,
+      "conservative_upper_bound_includes": [
+        "all direct FFmpeg allocator/buffer symbols",
+        "all libsystem_malloc.dylib samples",
+        "all memset and bzero samples"
+      ],
+      "direct_allocator_cpu_percent_median": 0.05392289026691831,
+      "run_count": 3,
+      "runs": [
+        {
+          "conservative_upper_bound_cpu_percent": 4.044216770018873,
+          "conservative_upper_bound_sample_weight_ns": 300000000,
+          "direct_allocator_cpu_percent": 0.05392289026691831,
+          "direct_allocator_sample_weight_ns": 4000000,
+          "direct_symbols": {
+            "av_malloc": 2.0,
+            "av_mallocz": 1.0,
+            "buffer_replace": 1.0
+          },
+          "total_sample_weight_ns": 7418000000,
+          "xml": "benchmark_artifacts/profiles/current-time-3run/time-profile-run-01.xml",
+          "xml_sha256": "efa1f04130f21ce06b9861977cbab702dde052cf248c9953d2df4bf1295f8955"
+        },
+        {
+          "conservative_upper_bound_cpu_percent": 3.7471662888385118,
+          "conservative_upper_bound_sample_weight_ns": 281000000,
+          "direct_allocator_cpu_percent": 0.0,
+          "direct_allocator_sample_weight_ns": 0,
+          "direct_symbols": {},
+          "total_sample_weight_ns": 7499000000,
+          "xml": "benchmark_artifacts/profiles/current-time-3run/time-profile-run-02.xml",
+          "xml_sha256": "7bf2591c124ee60f06350b18cb6a135985de918face93a4cfce2b9ed90b5c584"
+        },
+        {
+          "conservative_upper_bound_cpu_percent": 4.0121822033898304,
+          "conservative_upper_bound_sample_weight_ns": 303000000,
+          "direct_allocator_cpu_percent": 0.13241525423728814,
+          "direct_allocator_sample_weight_ns": 10000000,
+          "direct_symbols": {
+            "av_buffer_unref": 1.0,
+            "av_malloc": 2.0,
+            "av_mallocz": 1.0,
+            "buffer_replace": 6.0
+          },
+          "total_sample_weight_ns": 7552000000,
+          "xml": "benchmark_artifacts/profiles/current-time-3run/time-profile-run-03.xml",
+          "xml_sha256": "a9763e50384cf83b3ba1a63544a086c89c7ddc29e8b82d8e8e4e2fb48db1d710"
+        }
+      ]
+    },
+    "tool": "Instruments Time Profiler"
+  },
+  "baseline_suite": {
+    "label": "410ce6b",
+    "manifest_sha256": "b40e6ca0bc242d443d863f2d798ed510db8cb40aa2918c1df4e7b424a21fe732",
+    "platform": "macOS-15.6.1-arm64-arm-64bit",
+    "python": "3.9.6",
+    "realtime_runner_sha256": "56ddd6702b0ea6527e184c347ef45af77efb8bfdfa56468fdcbf65dc173df80e",
+    "runner_sha256": "29ac0f8e4aeb52b068ecc24aaf656ba4ed6b5f9b5741bdcf275b7ca35e1aa110",
+    "runs": 5,
+    "schema_version": 1,
+    "warmups": 1
+  },
+  "cases": {
+    "h264_1080p24": {
+      "baseline": {
+        "checksums": [
+          18065298261563625599
+        ],
+        "completed_count": 5,
+        "cpu_median_ms": 1476.788,
+        "pixel_formats": [
+          "yuv420p"
+        ],
+        "pool_acquire_median": 0.0,
+        "pool_inflight_after_max": 0.0,
+        "present_lateness_average_median_us": 0.0,
+        "rss_median_bytes": 108527616.0,
+        "run_count": 5,
+        "video_dropped_late_median": 0.0,
+        "video_frame_counts": [
+          240
+        ],
+        "video_queue_high_watermark_median": 0.0,
+        "wall_median_ms": 251.782,
+        "wall_p95_ms": 254.3166
+      },
+      "case": {
+        "codec": "h264",
+        "f1_required": true,
+        "filename": "tearsofsteel-1080p24-h264.mp4",
+        "hold_video_frames": 3,
+        "id": "h264_1080p24",
+        "max_video_frames": 240,
+        "minimum_runs": 5,
+        "report_interval_ms": 100,
+        "sha256": "5f54703c66a86a8d6de7e8021d53de1cf5c82216d5c6361d832bdb85084d5984",
+        "timeout_ms": 120000,
+        "url": "https://test.playready.microsoft.com/media/profficialsite/tearsofsteel_1080p_60s_24fps.6000kbps.1920x1080.h264-8b.2ch.128kbps.aac.mp4"
+      },
+      "cpu_delta_percent": 0.07394426281904364,
+      "current": {
+        "checksums": [
+          18065298261563625599
+        ],
+        "completed_count": 5,
+        "cpu_median_ms": 1477.88,
+        "pixel_formats": [
+          "yuv420p"
+        ],
+        "pool_acquire_median": 0.0,
+        "pool_inflight_after_max": 0.0,
+        "present_lateness_average_median_us": 0.0,
+        "rss_median_bytes": 108576768.0,
+        "run_count": 5,
+        "video_dropped_late_median": 0.0,
+        "video_frame_counts": [
+          240
+        ],
+        "video_queue_high_watermark_median": 0.0,
+        "wall_median_ms": 255.569,
+        "wall_p95_ms": 257.09659999999997
+      },
+      "rss_delta_percent": 0.04528985507246377,
+      "wall_delta_percent": 1.5040789254196
+    },
+    "hevc_4k24": {
+      "baseline": {
+        "checksums": [
+          17617338207265480308
+        ],
+        "completed_count": 5,
+        "cpu_median_ms": 6878.343000000001,
+        "pixel_formats": [
+          "yuv420p"
+        ],
+        "pool_acquire_median": 0.0,
+        "pool_inflight_after_max": 0.0,
+        "present_lateness_average_median_us": 0.0,
+        "rss_median_bytes": 451821568.0,
+        "run_count": 5,
+        "video_dropped_late_median": 0.0,
+        "video_frame_counts": [
+          240
+        ],
+        "video_queue_high_watermark_median": 0.0,
+        "wall_median_ms": 1007.794,
+        "wall_p95_ms": 1013.7138
+      },
+      "case": {
+        "codec": "hevc",
+        "f1_required": true,
+        "filename": "tearsofsteel-4k24-hevc.mp4",
+        "hold_video_frames": 3,
+        "id": "hevc_4k24",
+        "max_video_frames": 240,
+        "minimum_runs": 5,
+        "report_interval_ms": 100,
+        "sha256": "af69bb5d854a0f2106d59b57b6fe543faa1831a7ed83e3b9d6ecd8de52be962f",
+        "timeout_ms": 180000,
+        "url": "https://test.playready.microsoft.com/media/profficialsite/tearsofsteel_4k_60s_24fps.12000kbps.3840x2160.h265-8b.2ch.128kbps.aac.mp4"
+      },
+      "cpu_delta_percent": 0.5431540706824255,
+      "current": {
+        "checksums": [
+          17617338207265480308
+        ],
+        "completed_count": 5,
+        "cpu_median_ms": 6915.703,
+        "pixel_formats": [
+          "yuv420p"
+        ],
+        "pool_acquire_median": 0.0,
+        "pool_inflight_after_max": 0.0,
+        "present_lateness_average_median_us": 0.0,
+        "rss_median_bytes": 451985408.0,
+        "run_count": 5,
+        "video_dropped_late_median": 0.0,
+        "video_frame_counts": [
+          240
+        ],
+        "video_queue_high_watermark_median": 0.0,
+        "wall_median_ms": 1005.353,
+        "wall_p95_ms": 1010.4300000000001
+      },
+      "rss_delta_percent": 0.0362621024767016,
+      "wall_delta_percent": -0.24221219812779507
+    },
+    "hevc_4k60_realtime": {
+      "baseline": {
+        "checksums": [
+          18434670839406717555
+        ],
+        "completed_count": 5,
+        "cpu_median_ms": 7418.003000000001,
+        "pixel_formats": [],
+        "pool_acquire_median": 0.0,
+        "pool_inflight_after_max": 0.0,
+        "present_lateness_average_median_us": 1258.785,
+        "rss_median_bytes": 801406976.0,
+        "run_count": 5,
+        "video_dropped_late_median": 0.0,
+        "video_frame_counts": [
+          600
+        ],
+        "video_queue_high_watermark_median": 8.0,
+        "wall_median_ms": 10670.069,
+        "wall_p95_ms": 10670.509000000002
+      },
+      "case": {
+        "benchmark_kind": "realtime_pipeline",
+        "codec": "hevc-main10",
+        "f1_required": true,
+        "filename": "bbb-4k60-hevc-main10.mp4",
+        "id": "hevc_4k60_realtime",
+        "max_presented_frames": 600,
+        "minimum_runs": 5,
+        "sha256": "456cdf865a5416a7661bdece55c47b67f85ebff0287595bf9af34211972e4b43",
+        "timeout_ms": 30000,
+        "url": "https://test.playready.microsoft.com/media/profficialsite/bbb-3840x2160-cfg02-frag-6mbps.mp4"
+      },
+      "cpu_delta_percent": -0.0011323802376439138,
+      "current": {
+        "checksums": [
+          18434670839406717555
+        ],
+        "completed_count": 5,
+        "cpu_median_ms": 7417.919000000001,
+        "pixel_formats": [],
+        "pool_acquire_median": 0.0,
+        "pool_inflight_after_max": 0.0,
+        "present_lateness_average_median_us": 1262.592,
+        "rss_median_bytes": 801439744.0,
+        "run_count": 5,
+        "video_dropped_late_median": 0.0,
+        "video_frame_counts": [
+          600
+        ],
+        "video_queue_high_watermark_median": 8.0,
+        "wall_median_ms": 10670.111,
+        "wall_p95_ms": 10671.057
+      },
+      "rss_delta_percent": 0.004088808929958703,
+      "wall_delta_percent": 0.00039362444611445877
+    }
+  },
+  "current_suite": {
+    "label": "e01d7cf",
+    "manifest_sha256": "b40e6ca0bc242d443d863f2d798ed510db8cb40aa2918c1df4e7b424a21fe732",
+    "platform": "macOS-15.6.1-arm64-arm-64bit",
+    "python": "3.9.6",
+    "realtime_runner_sha256": "7fb4944412992de872e5af04659b67064ba3dc23d7a3403df216293667b001db",
+    "runner_sha256": "1af155e2f80d4bdc365d29f663b1adb09928ef0f3fa82bec0fdd4603331b1216",
+    "runs": 5,
+    "schema_version": 1,
+    "warmups": 1
+  },
+  "decision": "CLOSED",
+  "reasons": [
+    "decoder allocator \u5f52\u56e0\u4f4e\u4e8e\u914d\u7f6e\u95e8\u69db\uff1aCPU 4.044% / 5.0%\uff0callocation \u4e0d\u53ef\u7528 / 15.0%"
+  ],
+  "schema_version": 1,
+  "start_f1": false,
+  "thresholds": {
+    "minimum_allocator_allocation_percent": 15.0,
+    "minimum_allocator_cpu_percent": 5.0
+  }
+}

@@ -59,7 +59,7 @@ void staleGenerationDoesNotConsumeAnchor()
     assert(current.shouldFill);
 }
 
-void firstCurrentAudioConsumesAnchorOnce()
+void firstAudioChecksGapOnlyOnceAndKeepsClockFloor()
 {
     media_sdk::runtime::SeekClockAnchor anchor;
     anchor.begin(2, 4763ms, 2000ms);
@@ -70,6 +70,14 @@ void firstCurrentAudioConsumesAnchorOnce()
     assert(first.shouldFill);
     assert(!second.shouldFill);
     assert(second.generation == 0);
+    assert(anchor.activeFor(2));
+    assert(anchor.target() == 4763ms);
+
+    anchor.begin(3, 500ms);
+    assert(!anchor.activeFor(2));
+    assert(anchor.inspectFirstAudio(3, 510ms).shouldFill);
+    anchor.clear();
+    assert(!anchor.activeFor(3));
 }
 
 } // namespace
@@ -80,5 +88,5 @@ int main()
     largeGapIsReportedButNotFilled();
     backwardOrExactAudioDoesNotFill();
     staleGenerationDoesNotConsumeAnchor();
-    firstCurrentAudioConsumesAnchorOnce();
+    firstAudioChecksGapOnlyOnceAndKeepsClockFloor();
 }

@@ -2,12 +2,13 @@
 .DS_Store
 .AppleDouble
 .LSOverride
-.vscode
 .clang-tidy
-.clang-format
 
 # Build
 build/
+build-*/
+benchmark_artifacts/
+benchmark_media/
 dist/
 .worktrees/
 *.o

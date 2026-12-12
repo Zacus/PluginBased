@@ -1,5 +1,6 @@
 #include "media_sdk/Player.h"
 #include "media_sdk/DecodeFrameSink.h"
+#include "VideoBurstMov.h"
 
 #include <algorithm>
 #include <cassert>
@@ -12,6 +13,7 @@
 #include <fstream>
 #include <mutex>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <variant>
 #include <vector>
@@ -26,6 +28,20 @@ extern "C" {
 using namespace std::chrono_literals;
 
 namespace {
+
+// stop() is asynchronous. Declare this guard before the player so FFmpeg
+// has closed the input by the time Windows is asked to delete it.
+struct SampleCleanup
+{
+    const std::filesystem::path& path;
+
+    ~SampleCleanup()
+    {
+        std::error_code error;
+        const bool removed = std::filesystem::remove(path, error);
+        assert(removed && !error);
+    }
+};
 
 void writeLe16(std::ofstream& out, std::uint16_t value)
 {
@@ -78,14 +94,15 @@ std::filesystem::path writeTinyWav()
     return path;
 }
 
-std::filesystem::path writeAudioFirstVideoSample()
+std::filesystem::path writeAudioFirstVideoSample(bool sparseVideo = false, AVSampleFormat format = AV_SAMPLE_FMT_S16)
 {
-    const auto path = std::filesystem::temp_directory_path()
-        / ("media_sdk_core_audio_first_video_" +
-           std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".nut");
+    auto path = std::filesystem::temp_directory_path() / u8"媒体_audio_first_video_";
+    path += std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".nut";
 
+    const auto utf8Path = path.u8string();
+    const auto* filename = reinterpret_cast<const char*>(utf8Path.c_str());
     AVFormatContext* rawContext = nullptr;
-    assert(avformat_alloc_output_context2(&rawContext, nullptr, "nut", path.string().c_str()) >= 0);
+    assert(avformat_alloc_output_context2(&rawContext, nullptr, "nut", filename) >= 0);
     assert(rawContext);
 
     auto* audio = avformat_new_stream(rawContext, nullptr);
@@ -93,13 +110,14 @@ std::filesystem::path writeAudioFirstVideoSample()
     audio->id = 0;
     audio->time_base = AVRational { 1, 8000 };
     audio->codecpar->codec_type = AVMEDIA_TYPE_AUDIO;
-    audio->codecpar->codec_id = AV_CODEC_ID_PCM_S16LE;
-    audio->codecpar->format = AV_SAMPLE_FMT_S16;
+    audio->codecpar->codec_id = format == AV_SAMPLE_FMT_U8 ? AV_CODEC_ID_PCM_U8 : AV_CODEC_ID_PCM_S16LE;
+    audio->codecpar->format = format;
     audio->codecpar->sample_rate = 8000;
     audio->codecpar->ch_layout = AV_CHANNEL_LAYOUT_MONO;
-    audio->codecpar->bits_per_coded_sample = 16;
-    audio->codecpar->block_align = 2;
-    audio->codecpar->bit_rate = 128000;
+    const auto sampleBytes = av_get_bytes_per_sample(format);
+    audio->codecpar->bits_per_coded_sample = sampleBytes * 8;
+    audio->codecpar->block_align = sampleBytes;
+    audio->codecpar->bit_rate = 8000 * sampleBytes * 8;
 
     auto* video = avformat_new_stream(rawContext, nullptr);
     assert(video);
@@ -111,12 +129,13 @@ std::filesystem::path writeAudioFirstVideoSample()
     video->codecpar->width = 16;
     video->codecpar->height = 16;
 
-    assert(avio_open(&rawContext->pb, path.string().c_str(), AVIO_FLAG_WRITE) >= 0);
+    assert(avio_open(&rawContext->pb, filename, AVIO_FLAG_WRITE) >= 0);
     assert(avformat_write_header(rawContext, nullptr) >= 0);
 
     constexpr int audioSamplesPerPacket = 160;
-    std::vector<std::byte> audioSamples(audioSamplesPerPacket * 2);
-    for (int packetIndex = 0; packetIndex < 8; ++packetIndex) {
+    std::vector<std::byte> audioSamples(audioSamplesPerPacket * sampleBytes);
+    const int audioPackets = sparseVideo ? 200 : 8;
+    for (int packetIndex = 0; packetIndex < audioPackets; ++packetIndex) {
         AVPacket* packet = av_packet_alloc();
         assert(packet);
         assert(av_new_packet(packet, static_cast<int>(audioSamples.size())) >= 0);
@@ -136,17 +155,19 @@ std::filesystem::path writeAudioFirstVideoSample()
         videoFrame[i + 2] = std::byte { 0x10 };
         videoFrame[i + 3] = std::byte { 0x80 };
     }
-    AVPacket* packet = av_packet_alloc();
-    assert(packet);
-    assert(av_new_packet(packet, static_cast<int>(videoFrame.size())) >= 0);
-    std::memcpy(packet->data, videoFrame.data(), videoFrame.size());
-    packet->stream_index = video->index;
-    packet->pts = 0;
-    packet->dts = 0;
-    packet->duration = 1;
-    packet->flags |= AV_PKT_FLAG_KEY;
-    assert(av_interleaved_write_frame(rawContext, packet) >= 0);
-    av_packet_free(&packet);
+    const int videoPackets = sparseVideo ? 2 : 1;
+    for (int i = 0; i < videoPackets; ++i) {
+        AVPacket* packet = av_packet_alloc();
+        assert(packet);
+        assert(av_new_packet(packet, static_cast<int>(videoFrame.size())) >= 0);
+        std::memcpy(packet->data, videoFrame.data(), videoFrame.size());
+        packet->stream_index = video->index;
+        packet->pts = packet->dts = av_rescale_q(i * 3, { 1, 1 }, video->time_base);
+        packet->duration = 1;
+        packet->flags |= AV_PKT_FLAG_KEY;
+        assert(av_interleaved_write_frame(rawContext, packet) >= 0);
+        av_packet_free(&packet);
+    }
 
     assert(av_write_trailer(rawContext) >= 0);
     avio_closep(&rawContext->pb);
@@ -160,8 +181,10 @@ std::filesystem::path writeLongGopVideoSample()
         / ("media_sdk_core_long_gop_video_" +
            std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".nut");
 
+    const auto utf8Path = path.u8string();
+    const auto* filename = reinterpret_cast<const char*>(utf8Path.c_str());
     AVFormatContext* rawContext = nullptr;
-    assert(avformat_alloc_output_context2(&rawContext, nullptr, "nut", path.string().c_str()) >= 0);
+    assert(avformat_alloc_output_context2(&rawContext, nullptr, "nut", filename) >= 0);
     assert(rawContext);
 
     auto* video = avformat_new_stream(rawContext, nullptr);
@@ -174,7 +197,7 @@ std::filesystem::path writeLongGopVideoSample()
     video->codecpar->width = 16;
     video->codecpar->height = 16;
 
-    assert(avio_open(&rawContext->pb, path.string().c_str(), AVIO_FLAG_WRITE) >= 0);
+    assert(avio_open(&rawContext->pb, filename, AVIO_FLAG_WRITE) >= 0);
     assert(avformat_write_header(rawContext, nullptr) >= 0);
 
     std::vector<std::byte> videoFrame(16 * 16 * 2);
@@ -212,8 +235,10 @@ std::filesystem::path writeSparseKeyframeVideoSample()
         / ("media_sdk_core_sparse_keyframe_video_" +
            std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".nut");
 
+    const auto utf8Path = path.u8string();
+    const auto* filename = reinterpret_cast<const char*>(utf8Path.c_str());
     AVFormatContext* rawContext = nullptr;
-    assert(avformat_alloc_output_context2(&rawContext, nullptr, "nut", path.string().c_str()) >= 0);
+    assert(avformat_alloc_output_context2(&rawContext, nullptr, "nut", filename) >= 0);
     assert(rawContext);
 
     auto* video = avformat_new_stream(rawContext, nullptr);
@@ -226,7 +251,7 @@ std::filesystem::path writeSparseKeyframeVideoSample()
     video->codecpar->width = 16;
     video->codecpar->height = 16;
 
-    assert(avio_open(&rawContext->pb, path.string().c_str(), AVIO_FLAG_WRITE) >= 0);
+    assert(avio_open(&rawContext->pb, filename, AVIO_FLAG_WRITE) >= 0);
     assert(avformat_write_header(rawContext, nullptr) >= 0);
 
     std::vector<std::byte> videoFrame(16 * 16 * 2);
@@ -313,13 +338,11 @@ public:
             m_cv.wait(lock, [&]() { return !m_blockAudioFrames; });
         }
 
-        {
-            std::scoped_lock lock(m_mutex);
-            if (m_cancelAudioFrames)
-                return { .status = media_sdk::DecodeFramePushStatus::Cancelled };
-        }
-
         std::scoped_lock lock(m_mutex);
+        if (m_audioStatus != media_sdk::DecodeFramePushStatus::Accepted)
+            return { .status = m_audioStatus };
+        if (metadata.generation > 0)
+            m_seekAudioBytes += frame.samples().size();
         ++m_audioFrames;
         m_lastSessionId = metadata.sessionId;
         m_lastGeneration = metadata.generation;
@@ -353,7 +376,7 @@ public:
         m_lastGeneration = metadata.generation;
         m_lastVideoPts = frame.pts();
         m_cv.notify_all();
-        return { .status = media_sdk::DecodeFramePushStatus::Accepted };
+        return { .status = m_videoStatus };
     }
 
     bool waitForAudioFrame(std::chrono::milliseconds timeout = 3s)
@@ -387,10 +410,11 @@ public:
         });
     }
 
-    void releaseVideoFrames()
+    void releaseVideoFrames(media_sdk::DecodeFramePushStatus status = media_sdk::DecodeFramePushStatus::Accepted)
     {
         {
             std::scoped_lock lock(m_mutex);
+            m_videoStatus = status;
             m_blockVideoFrames = false;
         }
         m_cv.notify_all();
@@ -398,9 +422,14 @@ public:
 
     bool waitForVideoFrame(std::chrono::milliseconds timeout = 3s)
     {
+        return waitForVideoFrames(1, timeout);
+    }
+
+    bool waitForVideoFrames(int count, std::chrono::milliseconds timeout = 3s)
+    {
         std::unique_lock lock(m_mutex);
         return m_cv.wait_for(lock, timeout, [&]() {
-            return m_videoFrames > 0;
+            return m_videoFrames >= count;
         });
     }
 
@@ -419,23 +448,20 @@ public:
         });
     }
 
-    void releaseAudioFrames()
+    void releaseAudioFrames(media_sdk::DecodeFramePushStatus status = media_sdk::DecodeFramePushStatus::Accepted)
     {
         {
             std::scoped_lock lock(m_mutex);
+            m_audioStatus = status;
             m_blockAudioFrames = false;
         }
         m_cv.notify_all();
     }
 
-    void cancelBlockedAudioFrames()
+    std::size_t seekAudioBytes() const
     {
-        {
-            std::scoped_lock lock(m_mutex);
-            m_cancelAudioFrames = true;
-            m_blockAudioFrames = false;
-        }
-        m_cv.notify_all();
+        std::scoped_lock lock(m_mutex);
+        return m_seekAudioBytes;
     }
 
     int audioFrames() const
@@ -456,6 +482,12 @@ public:
         return m_lastAudioPts;
     }
 
+    std::chrono::microseconds lastVideoPts() const
+    {
+        std::scoped_lock lock(m_mutex);
+        return m_lastVideoPts;
+    }
+
 private:
     mutable std::mutex m_mutex;
     std::condition_variable m_cv;
@@ -467,7 +499,9 @@ private:
     std::chrono::microseconds m_lastVideoPts { 0 };
     bool m_blockAudioFrames = false;
     bool m_audioFrameBlocked = false;
-    bool m_cancelAudioFrames = false;
+    std::size_t m_seekAudioBytes = 0;
+    media_sdk::DecodeFramePushStatus m_audioStatus = media_sdk::DecodeFramePushStatus::Accepted;
+    media_sdk::DecodeFramePushStatus m_videoStatus = media_sdk::DecodeFramePushStatus::Accepted;
     bool m_blockVideoFrames = false;
     bool m_videoFrameBlocked = false;
 };
@@ -492,6 +526,11 @@ bool hasEof(const media_sdk::PlayerEvent& event)
 bool hasError(const media_sdk::PlayerEvent& event)
 {
     return std::holds_alternative<media_sdk::ErrorEvent>(event.payload);
+}
+
+bool hasDecodePerformance(const media_sdk::PlayerEvent& event)
+{
+    return std::holds_alternative<media_sdk::DecodePerformanceEvent>(event.payload);
 }
 
 bool hasPositionAtOrAfter(const media_sdk::PlayerEvent& event,
@@ -534,6 +573,7 @@ void assertSingleSession(const std::vector<media_sdk::PlayerEvent>& events,
 void testOpenPlayReachesEof()
 {
     const auto samplePath = writeTinyWav();
+    const SampleCleanup cleanup { samplePath };
     RecordingSink sink;
     RecordingFrameSink frames;
     media_sdk::Player player({}, sink, frames);
@@ -559,13 +599,12 @@ void testOpenPlayReachesEof()
     assert(eof);
     assert(eof->metadata.sessionId == mediaInfo->metadata.sessionId);
     assert(eof->metadata.generation == mediaInfo->metadata.generation);
-
-    std::filesystem::remove(samplePath);
 }
 
 void testSeekEmitsPositionAndContinuesPlayback()
 {
     const auto samplePath = writeTinyWav();
+    const SampleCleanup cleanup { samplePath };
     RecordingSink sink;
     RecordingFrameSink frames;
     media_sdk::Player player({}, sink, frames);
@@ -614,12 +653,12 @@ void testSeekEmitsPositionAndContinuesPlayback()
     assert(seekCompletedPayload->requestedPosition == seekCompletedPayload->position);
 
     player.stop();
-    std::filesystem::remove(samplePath);
 }
 
 void testPausedSeekPrerollsFrameWithoutResumingPlayback()
 {
     const auto samplePath = writeTinyWav();
+    const SampleCleanup cleanup { samplePath };
     RecordingSink sink;
     RecordingFrameSink frames;
     media_sdk::Player player({}, sink, frames);
@@ -641,12 +680,12 @@ void testPausedSeekPrerollsFrameWithoutResumingPlayback()
     assert(!sink.waitFor(hasEof, 100ms));
 
     player.stop();
-    std::filesystem::remove(samplePath);
 }
 
 void testSeekCompletionEmitsWhenTargetFrameReachesDeliveryBoundary()
 {
     const auto samplePath = writeTinyWav();
+    const SampleCleanup cleanup { samplePath };
     RecordingSink sink;
     RecordingFrameSink frames;
     media_sdk::Player player({}, sink, frames);
@@ -666,12 +705,12 @@ void testSeekCompletionEmitsWhenTargetFrameReachesDeliveryBoundary()
     assert(frames.waitForAudioFrame());
 
     player.stop();
-    std::filesystem::remove(samplePath);
 }
 
 void testPausedSeekDoesNotPrerollVideoBeforeTarget()
 {
     const auto samplePath = writeLongGopVideoSample();
+    const SampleCleanup cleanup { samplePath };
     RecordingSink sink;
     RecordingFrameSink frames;
     media_sdk::Player player({}, sink, frames);
@@ -686,12 +725,281 @@ void testPausedSeekDoesNotPrerollVideoBeforeTarget()
     }, 500ms));
 
     player.stop();
-    std::filesystem::remove(samplePath);
+}
+
+void checkPausedSeekPastLastPts(std::chrono::milliseconds target, int expectedFrames)
+{
+    // Two bursts of 16 frames at 25 fps. The last frame spans [1240, 1280) ms.
+    const auto samplePath = media_sdk::test::writeVideoBurstMov(16, 25, 16);
+    const SampleCleanup cleanup { samplePath };
+    RecordingSink sink;
+    RecordingFrameSink frames;
+    media_sdk::Player player({}, sink, frames);
+    assert(player.open(samplePath).ok());
+    assert(sink.waitFor([](const auto& event) {
+        const auto* info = std::get_if<media_sdk::MediaInfoEvent>(&event.payload);
+        return info && info->info.duration == 1280ms;
+    }));
+
+    assert(player.seek(target, media_sdk::SeekPlaybackMode::PreservePlaybackState, 42).ok());
+    assert(sink.waitFor([target](const auto& event) {
+        const auto* seek = std::get_if<media_sdk::SeekCompletedEvent>(&event.payload);
+        return seek && seek->requestId == 42 && seek->requestedPosition == target
+            && seek->position == target && !seek->exact && !seek->firstVideoPts;
+    }));
+    // Completion precedes frame delivery. Wait for the worker to finish the command.
+    player.stop();
+    assert(sink.waitFor([](const auto& event) {
+        return hasState(event, media_sdk::PlayerState::Stopped);
+    }));
+    assert(frames.videoFrames() == expectedFrames);
+    if (expectedFrames > 0)
+        assert(frames.lastVideoPts() == 1240ms);
+    assert(std::ranges::none_of(sink.snapshot(), [](const auto& event) {
+        return hasEof(event) || hasError(event) || hasState(event, media_sdk::PlayerState::Playing);
+    }));
+}
+
+void testPausedSeekPreviewsLastFrameOnlyAtDuration()
+{
+    checkPausedSeekPastLastPts(1279ms, 0);
+    checkPausedSeekPastLastPts(1280ms, 1);
+    checkPausedSeekPastLastPts(1281ms, 0);
+}
+
+void testPauseDuringSeekToDurationPreviewsLastFrameDespiteAudioPadding(bool pauseDuringAudio)
+{
+    const auto samplePath = media_sdk::test::writeVideoBurstMov(16, 25, 16, true);
+    const SampleCleanup cleanup { samplePath };
+    RecordingSink sink;
+    RecordingFrameSink frames;
+    media_sdk::Player player({}, sink, frames);
+    assert(player.open(samplePath).ok());
+    assert(sink.waitFor([](const auto& event) {
+        const auto* info = std::get_if<media_sdk::MediaInfoEvent>(&event.payload);
+        return info && info->info.duration == 1280ms;
+    }));
+
+    frames.blockVideoFrames();
+    player.play();
+    assert(frames.waitForBlockedVideoFrame());
+    assert(player.seek(1280ms, media_sdk::SeekPlaybackMode::ResumePlayback, 42).ok());
+    if (pauseDuringAudio) {
+        frames.blockAudioFrames();
+        frames.releaseVideoFrames();
+        assert(frames.waitForBlockedAudioFrame());
+        player.pause();
+        frames.releaseAudioFrames();
+    } else {
+        player.pause();
+        frames.releaseVideoFrames();
+    }
+
+    assert(sink.waitFor([](const auto& event) {
+        const auto* seek = std::get_if<media_sdk::SeekCompletedEvent>(&event.payload);
+        return seek && seek->requestId == 42 && seek->firstAudioPts == 1280ms;
+    }));
+    // The first push predates the seek. Its replacement must arrive without resuming.
+    const bool receivedPreview = frames.waitForVideoFrames(2);
+    player.stop();
+    assert(sink.waitFor([](const auto& event) {
+        return hasState(event, media_sdk::PlayerState::Stopped);
+    }));
+    assert(receivedPreview && frames.videoFrames() == 2);
+    assert(frames.lastVideoPts() == 1240ms);
+    const auto events = sink.snapshot();
+    assert(std::ranges::count_if(events, [](const auto& event) {
+        return std::holds_alternative<media_sdk::SeekCompletedEvent>(event.payload);
+    }) == 1);
+    assert(std::ranges::none_of(events, [](const auto& event) {
+        return hasEof(event) || hasError(event)
+            || (event.metadata.generation == 1 && hasState(event, media_sdk::PlayerState::Playing));
+    }));
+}
+
+enum class PauseTiming { BeforeSeek, BeforeAudio, DuringAudio };
+
+void testPausedSeekPreviewsAndResumesWithoutLosingSamples(PauseTiming pause)
+{
+    // At 5 fps several PCM packets can precede the target video frame.
+    const auto samplePath = media_sdk::test::writeVideoBurstMov(16, 5, 16);
+    const SampleCleanup cleanup { samplePath };
+    RecordingSink sink;
+    RecordingFrameSink frames;
+    media_sdk::Player player({}, sink, frames);
+    assert(player.open(samplePath).ok());
+    assert(sink.waitFor(hasMediaInfo));
+    if (pause == PauseTiming::BeforeSeek) {
+        frames.blockAudioFrames();
+        // A superseded preview must not leak its deferred samples on resume.
+        assert(player.seek(2001ms, media_sdk::SeekPlaybackMode::PreservePlaybackState, 41).ok());
+        assert(frames.waitForVideoFrame());
+        assert(frames.lastVideoPts() == 2200ms);
+        assert(player.seek(3001ms, media_sdk::SeekPlaybackMode::PreservePlaybackState, 42).ok());
+        assert(frames.waitForVideoFrames(2));
+        assert(frames.audioFrames() == 0);
+        frames.releaseAudioFrames();
+    } else {
+        frames.blockVideoFrames();
+        player.play();
+        assert(frames.waitForBlockedVideoFrame());
+        assert(player.seek(3001ms, media_sdk::SeekPlaybackMode::ResumePlayback, 42).ok());
+        if (pause == PauseTiming::DuringAudio) {
+            frames.blockAudioFrames();
+            frames.releaseVideoFrames();
+            assert(frames.waitForBlockedAudioFrame());
+            player.pause();
+            frames.releaseAudioFrames();
+        } else {
+            player.pause();
+            frames.releaseVideoFrames();
+        }
+        assert(frames.waitForVideoFrames(2));
+        assert(frames.audioFrames() == 1);
+    }
+
+    assert(sink.waitFor([pause](const auto& event) {
+        const auto* seek = std::get_if<media_sdk::SeekCompletedEvent>(&event.payload);
+        if (!seek || seek->requestId != 42)
+            return false;
+        if (pause == PauseTiming::BeforeSeek)
+            return seek->firstVideoPts == 3200ms && !seek->firstAudioPts;
+        return seek->firstAudioPts == 3001ms && !seek->firstVideoPts;
+    }));
+    assert(frames.lastVideoPts() == 3200ms);
+    assert(std::ranges::none_of(sink.snapshot(), hasEof));
+
+    player.play();
+    assert(sink.waitFor(hasEof));
+    // The mono 8 kHz, 16-bit stream ends at 6400 ms.
+    assert(frames.seekAudioBytes() == (6400 - 3001) * 8 * 2);
+    assert(std::ranges::count_if(sink.snapshot(), [](const auto& event) {
+        const auto* seek = std::get_if<media_sdk::SeekCompletedEvent>(&event.payload);
+        return seek && seek->requestId == 42;
+    }) == 1);
+    player.stop();
+    assert(sink.waitFor([](const auto& event) {
+        return hasState(event, media_sdk::PlayerState::Stopped);
+    }));
+}
+
+void testPausedSeekWithManySmallAudioPacketsStillPreviewsSparseVideo()
+{
+    // Audio has 20 ms packets, video has frames only at 0 and 3000 ms.
+    const auto samplePath = writeAudioFirstVideoSample(true);
+    const SampleCleanup cleanup { samplePath };
+    RecordingSink sink;
+    RecordingFrameSink frames;
+    media_sdk::Player player({}, sink, frames);
+    assert(player.open(samplePath).ok());
+    assert(sink.waitFor(hasMediaInfo));
+    assert(player.seek(21ms).ok());
+    assert(frames.waitForVideoFrame());
+    assert(frames.lastVideoPts() == 3000ms);
+    assert(frames.audioFrames() == 0);
+    player.play();
+    assert(sink.waitFor(hasEof));
+    assert(frames.seekAudioBytes() == (4000 - 21) * 8 * 2);
+    player.stop();
+    assert(sink.waitFor([](const auto& event) {
+        return hasState(event, media_sdk::PlayerState::Stopped);
+    }));
+}
+
+void testUnsupportedAudioDoesNotPreventPausedVideoPreview()
+{
+    const auto samplePath = writeAudioFirstVideoSample(true, AV_SAMPLE_FMT_U8);
+    const SampleCleanup cleanup { samplePath };
+    RecordingSink sink;
+    RecordingFrameSink frames;
+    media_sdk::Player player({}, sink, frames);
+    assert(player.open(samplePath).ok());
+    assert(sink.waitFor(hasMediaInfo));
+    assert(player.seek(21ms).ok());
+    assert(frames.waitForVideoFrame());
+    assert(frames.lastVideoPts() == 3000ms);
+    assert(std::ranges::none_of(sink.snapshot(), hasError));
+    player.play();
+    assert(sink.waitFor([](const auto& event) {
+        return hasState(event, media_sdk::PlayerState::Error);
+    }));
+    const auto events = sink.snapshot();
+    assert(std::ranges::count_if(events, hasError) == 1);
+    const auto& error = std::get<media_sdk::ErrorEvent>(firstEventMatching(events, hasError)->payload);
+    assert(error.error.message == "Failed to trim audio for accurate seek");
+    player.stop();
+    assert(sink.waitFor([](const auto& event) {
+        return hasState(event, media_sdk::PlayerState::Stopped);
+    }));
+}
+
+void testStaleVideoStopsPausedPrerollButDoesNotStopPlayback()
+{
+    const auto samplePath = media_sdk::test::writeVideoBurstMov(16, 5, 16);
+    const SampleCleanup cleanup { samplePath };
+    RecordingSink sink;
+    RecordingFrameSink frames;
+    media_sdk::Player player({}, sink, frames);
+    assert(player.open(samplePath).ok());
+    assert(sink.waitFor(hasMediaInfo));
+    frames.releaseVideoFrames(media_sdk::DecodeFramePushStatus::StaleGeneration);
+    assert(player.seek(3001ms).ok());
+    assert(frames.waitForVideoFrame());
+    assert(!frames.waitForVideoFrames(2, 100ms));
+    assert(frames.audioFrames() == 0);
+
+    // The next playing command must still skip stale frames and reach EOF.
+    assert(player.seek(3001ms, media_sdk::SeekPlaybackMode::ResumePlayback).ok());
+    assert(sink.waitFor(hasEof));
+    assert(frames.videoFrames() > 2);
+    assert(std::ranges::none_of(sink.snapshot(), hasError));
+    player.stop();
+    assert(sink.waitFor([](const auto& event) {
+        return hasState(event, media_sdk::PlayerState::Stopped);
+    }));
+}
+
+void testFailedSeekPushStopsDelivery(media_sdk::DecodeFramePushStatus status, bool failAudio)
+{
+    const auto samplePath = media_sdk::test::writeVideoBurstMov(16, 25, 16, true);
+    const SampleCleanup cleanup { samplePath };
+    RecordingSink sink;
+    RecordingFrameSink frames;
+    media_sdk::Player player({}, sink, frames);
+    assert(player.open(samplePath).ok());
+    assert(sink.waitFor(hasMediaInfo));
+    frames.blockVideoFrames();
+    if (failAudio) {
+        player.play();
+        assert(frames.waitForBlockedVideoFrame());
+        frames.blockAudioFrames();
+    }
+    assert(player.seek(1280ms, media_sdk::SeekPlaybackMode::ResumePlayback, 42).ok());
+    if (failAudio) {
+        player.pause();
+        frames.releaseVideoFrames();
+        assert(frames.waitForBlockedAudioFrame());
+        frames.releaseAudioFrames(status);
+        // A failed audio push must not be followed by a tail video push.
+        assert(!frames.waitForVideoFrames(2, 100ms));
+    } else {
+        assert(frames.waitForBlockedVideoFrame());
+        frames.releaseVideoFrames(status);
+    }
+    player.stop();
+    assert(sink.waitFor([](const auto& event) {
+        return hasState(event, media_sdk::PlayerState::Stopped);
+    }));
+    const auto events = sink.snapshot();
+    assert(frames.videoFrames() == 1);
+    assert(std::ranges::none_of(events, hasEof));
+    assert(std::ranges::any_of(events, hasError) == (status == media_sdk::DecodeFramePushStatus::Closed));
 }
 
 void testSeekDoesNotPushAudioBeforeTarget()
 {
     const auto samplePath = writeTinyWav();
+    const SampleCleanup cleanup { samplePath };
     RecordingSink sink;
     RecordingFrameSink frames;
     media_sdk::Player player({}, sink, frames);
@@ -705,12 +1013,12 @@ void testSeekDoesNotPushAudioBeforeTarget()
     assert(frames.lastAudioPts() >= 100ms);
 
     player.stop();
-    std::filesystem::remove(samplePath);
 }
 
 void testSeekEmitsAudioPositionWhenTargetFrameReachesDeliveryBoundary()
 {
     const auto samplePath = writeTinyWav();
+    const SampleCleanup cleanup { samplePath };
     RecordingSink sink;
     RecordingFrameSink frames;
     media_sdk::Player player({}, sink, frames);
@@ -729,12 +1037,12 @@ void testSeekEmitsAudioPositionWhenTargetFrameReachesDeliveryBoundary()
     }));
 
     player.stop();
-    std::filesystem::remove(samplePath);
 }
 
 void testPausedVideoSeekPrerollSkipsAudioBackpressure()
 {
     const auto samplePath = writeAudioFirstVideoSample();
+    const SampleCleanup cleanup { samplePath };
     RecordingSink sink;
     RecordingFrameSink frames;
     media_sdk::Player player({}, sink, frames);
@@ -753,12 +1061,12 @@ void testPausedVideoSeekPrerollSkipsAudioBackpressure()
 
     frames.releaseAudioFrames();
     player.stop();
-    std::filesystem::remove(samplePath);
 }
 
 void testPlayingSeekDiscardLimitKeepsFilteringUntilTargetAudio()
 {
     const auto samplePath = writeTinyWav();
+    const SampleCleanup cleanup { samplePath };
     RecordingSink sink;
     RecordingFrameSink frames;
     media_sdk::PlayerConfig config;
@@ -782,12 +1090,12 @@ void testPlayingSeekDiscardLimitKeepsFilteringUntilTargetAudio()
     assert(frames.lastAudioPts() >= 300ms);
 
     player.stop();
-    std::filesystem::remove(samplePath);
 }
 
 void testBurstSeekCoalescesQueuedRequestsBeforeDecodeResumes()
 {
     const auto samplePath = writeTinyWav();
+    const SampleCleanup cleanup { samplePath };
     RecordingSink sink;
     RecordingFrameSink frames;
     media_sdk::Player player({}, sink, frames);
@@ -799,15 +1107,17 @@ void testBurstSeekCoalescesQueuedRequestsBeforeDecodeResumes()
     player.play();
     assert(frames.waitForBlockedAudioFrame());
 
-    assert(player.seek(100ms).ok());
-    assert(player.seek(150ms).ok());
-    assert(player.seek(200ms).ok());
+    assert(player.seek(100ms, media_sdk::SeekPlaybackMode::PreservePlaybackState, 101).ok());
+    assert(player.seek(150ms, media_sdk::SeekPlaybackMode::PreservePlaybackState, 102).ok());
+    assert(player.seek(200ms, media_sdk::SeekPlaybackMode::PreservePlaybackState, 103).ok());
 
     frames.releaseAudioFrames();
 
     assert(sink.waitFor([](const media_sdk::PlayerEvent& event) {
         return hasSeekCompletedAtOrAfter(event, 200ms);
     }));
+    // Completion precedes the new push. Wait for the unblocked frame and its replacement.
+    assert(frames.waitForAudioFrames(2));
 
     player.stop();
 
@@ -833,13 +1143,69 @@ void testBurstSeekCoalescesQueuedRequestsBeforeDecodeResumes()
     const auto* payload = std::get_if<media_sdk::SeekCompletedEvent>(&seekCompleted->payload);
     assert(payload);
     assert(payload->requestedPosition == payload->position);
+    assert(payload->requestId == 103);
+}
 
-    std::filesystem::remove(samplePath);
+void testPauseDuringPlayingSeekCompletesWithoutPlay(const std::filesystem::path& samplePath,
+                                                    bool blockVideo)
+{
+    const SampleCleanup cleanup { samplePath };
+    RecordingSink sink;
+    RecordingFrameSink frames;
+    media_sdk::Player player({}, sink, frames);
+
+    assert(player.open(samplePath).ok());
+    assert(sink.waitFor(hasMediaInfo));
+    if (blockVideo)
+        frames.blockVideoFrames();
+    else
+        frames.blockAudioFrames();
+    player.play();
+    assert(blockVideo ? frames.waitForBlockedVideoFrame() : frames.waitForBlockedAudioFrame());
+    const int beforeAudio = frames.audioFrames();
+    const int beforeVideo = frames.videoFrames();
+
+    // Queue the seek and subsequent pause together, before the worker can preroll.
+    const auto target = blockVideo ? 0ms : 100ms;
+    assert(player.seek(target, media_sdk::SeekPlaybackMode::ResumePlayback, 42).ok());
+    player.pause();
+    player.pause();
+    if (blockVideo)
+        frames.releaseVideoFrames();
+    else
+        frames.releaseAudioFrames();
+    assert(sink.waitFor([](const auto& event) {
+        return event.metadata.generation == 1 && hasState(event, media_sdk::PlayerState::Paused);
+    }));
+    assert(sink.waitFor([target](const auto& event) {
+        const auto* completion = std::get_if<media_sdk::SeekCompletedEvent>(&event.payload);
+        return completion && completion->requestId == 42 && completion->requestedPosition == target;
+    }));
+    if (blockVideo)
+        assert(frames.waitForVideoFrames(beforeVideo + 2));
+    player.stop();
+    assert(sink.waitFor([](const auto& event) {
+        return hasState(event, media_sdk::PlayerState::Stopped);
+    }));
+    // The unblocked frame, one target preview and at most one confirming audio frame.
+    if (blockVideo) {
+        assert(frames.videoFrames() == beforeVideo + 2);
+        assert(frames.audioFrames() <= beforeAudio + 1);
+    } else {
+        assert(frames.audioFrames() == beforeAudio + 2);
+        assert(frames.videoFrames() == beforeVideo);
+    }
+    const auto events = sink.snapshot();
+    assert(std::ranges::none_of(events, hasEof));
+    assert(std::ranges::none_of(events, [](const auto& event) {
+        return event.metadata.generation == 1 && hasState(event, media_sdk::PlayerState::Playing);
+    }));
 }
 
 void testStopEmitsStoppedState()
 {
     const auto samplePath = writeTinyWav();
+    const SampleCleanup cleanup { samplePath };
     RecordingSink sink;
     RecordingFrameSink frames;
     media_sdk::Player player({}, sink, frames);
@@ -852,13 +1218,38 @@ void testStopEmitsStoppedState()
     assert(sink.waitFor([](const media_sdk::PlayerEvent& event) {
         return hasState(event, media_sdk::PlayerState::Stopped);
     }));
+}
 
-    std::filesystem::remove(samplePath);
+void testDecodeWorkerPublishesPerformanceReportsWithoutPerFramePoolMetadata()
+{
+    const auto samplePath = writeTinyWav();
+    const SampleCleanup cleanup { samplePath };
+    RecordingSink sink;
+    RecordingFrameSink frames;
+    media_sdk::PlayerConfig config;
+    config.decodePerformanceReportInterval = 0ms;
+    media_sdk::Player player(config, sink, frames);
+
+    assert(player.open(samplePath).ok());
+    assert(sink.waitFor(hasMediaInfo));
+    player.play();
+    assert(sink.waitFor(hasDecodePerformance));
+
+    const auto events = sink.snapshot();
+    const auto* event = firstEventMatching(events, hasDecodePerformance);
+    assert(event);
+    const auto* report = std::get_if<media_sdk::DecodePerformanceEvent>(&event->payload);
+    assert(report);
+    assert(report->videoPicturePool.acquireCount == 0);
+    assert(report->videoPicturePool.inFlightCount == 0);
+
+    player.stop();
 }
 
 void testCancelledFramePushDuringStopDoesNotEmitDecodeError()
 {
     const auto samplePath = writeTinyWav();
+    const SampleCleanup cleanup { samplePath };
     RecordingSink sink;
     RecordingFrameSink frames;
     media_sdk::Player player({}, sink, frames);
@@ -870,7 +1261,7 @@ void testCancelledFramePushDuringStopDoesNotEmitDecodeError()
     player.play();
     assert(frames.waitForBlockedAudioFrame());
 
-    frames.cancelBlockedAudioFrames();
+    frames.releaseAudioFrames(media_sdk::DecodeFramePushStatus::Cancelled);
     player.stop();
 
     assert(sink.waitFor([](const media_sdk::PlayerEvent& event) {
@@ -879,8 +1270,6 @@ void testCancelledFramePushDuringStopDoesNotEmitDecodeError()
 
     const auto events = sink.snapshot();
     assert(std::ranges::none_of(events, hasError));
-
-    std::filesystem::remove(samplePath);
 }
 
 } // namespace
@@ -892,12 +1281,30 @@ int main()
     testPausedSeekPrerollsFrameWithoutResumingPlayback();
     testSeekCompletionEmitsWhenTargetFrameReachesDeliveryBoundary();
     testPausedSeekDoesNotPrerollVideoBeforeTarget();
+    testPausedSeekPreviewsLastFrameOnlyAtDuration();
+    testPauseDuringSeekToDurationPreviewsLastFrameDespiteAudioPadding(false);
+    testPauseDuringSeekToDurationPreviewsLastFrameDespiteAudioPadding(true);
+    testPausedSeekPreviewsAndResumesWithoutLosingSamples(PauseTiming::BeforeSeek);
+    testPausedSeekPreviewsAndResumesWithoutLosingSamples(PauseTiming::BeforeAudio);
+    testPausedSeekPreviewsAndResumesWithoutLosingSamples(PauseTiming::DuringAudio);
+    testPausedSeekWithManySmallAudioPacketsStillPreviewsSparseVideo();
+    testUnsupportedAudioDoesNotPreventPausedVideoPreview();
+    testStaleVideoStopsPausedPrerollButDoesNotStopPlayback();
+    testFailedSeekPushStopsDelivery(media_sdk::DecodeFramePushStatus::StaleGeneration, true);
+    for (auto status : { media_sdk::DecodeFramePushStatus::Cancelled, media_sdk::DecodeFramePushStatus::Closed }) {
+        testFailedSeekPushStopsDelivery(status, true);
+        testFailedSeekPushStopsDelivery(status, false);
+    }
     testSeekDoesNotPushAudioBeforeTarget();
     testSeekEmitsAudioPositionWhenTargetFrameReachesDeliveryBoundary();
     testPausedVideoSeekPrerollSkipsAudioBackpressure();
     testPlayingSeekDiscardLimitKeepsFilteringUntilTargetAudio();
     testBurstSeekCoalescesQueuedRequestsBeforeDecodeResumes();
+    testPauseDuringPlayingSeekCompletesWithoutPlay(writeTinyWav(), false);
+    testPauseDuringPlayingSeekCompletesWithoutPlay(writeLongGopVideoSample(), true);
+    testPauseDuringPlayingSeekCompletesWithoutPlay(writeAudioFirstVideoSample(), true);
     testStopEmitsStoppedState();
+    testDecodeWorkerPublishesPerformanceReportsWithoutPerFramePoolMetadata();
     testCancelledFramePushDuringStopDoesNotEmitDecodeError();
     return 0;
 }

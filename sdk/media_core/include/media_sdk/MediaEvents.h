@@ -1,5 +1,6 @@
 #pragma once
 
+#include "media_sdk/Diagnostics.h"
 #include "media_sdk/Error.h"
 
 #include <chrono>
@@ -41,6 +42,8 @@ struct PositionChangedEvent {
     std::chrono::milliseconds position { 0 };
 };
 
+using SeekRequestId = std::uint64_t;
+
 struct SeekCompletedEvent {
     std::chrono::milliseconds position { 0 };
     std::chrono::milliseconds requestedPosition { position };
@@ -48,6 +51,12 @@ struct SeekCompletedEvent {
     std::optional<std::chrono::milliseconds> firstVideoPts;
     bool exact = true;
     bool audioGap = false;
+    SeekRequestId requestId = 0;
+};
+
+struct PlaybackRateChangedEvent {
+    double playbackRate = 1.0;
+    std::chrono::milliseconds position { 0 };
 };
 
 struct ErrorEvent {
@@ -55,6 +64,19 @@ struct ErrorEvent {
 };
 
 struct EndOfFileEvent {
+};
+
+struct DecodePerformanceEvent {
+    std::string decoderName;
+    std::int64_t decodedVideoFrames = 0;
+    std::int64_t transferAverageUs = 0;
+    std::int64_t transferMaxUs = 0;
+    std::int64_t normalizeAverageUs = 0;
+    std::int64_t normalizeMaxUs = 0;
+    std::int64_t framePushAverageWaitUs = 0;
+    std::int64_t framePushMaxWaitUs = 0;
+    VideoPicturePoolSnapshot videoPicturePool;
+    DecoderBufferPoolSnapshot decoderBufferPool;
 };
 
 struct EventMetadata {
@@ -67,8 +89,10 @@ using PlayerEventPayload = std::variant<
     StateChangedEvent,
     PositionChangedEvent,
     SeekCompletedEvent,
+    PlaybackRateChangedEvent,
     ErrorEvent,
-    EndOfFileEvent>;
+    EndOfFileEvent,
+    DecodePerformanceEvent>;
 
 struct PlayerEvent {
     EventMetadata metadata;
