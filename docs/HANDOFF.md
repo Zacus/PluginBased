@@ -1,26 +1,28 @@
 # PluginBased 开发交接
 
-2026-12-12 · `feature` 分支 · 产品版本 `1.0.0` · 最近一次代码提交 `2308f5e`
+2026-12-12 · `feature` 分支 · 产品版本 `1.0.0` · 播放修复 `6a388b0` · CI 修复 `467f5b4`
 
 ## 1. 接手摘要
 
-**PlayPlugin 返回主页后丢失播放状态的问题已经修复。** 同一进程内，播放中离页会暂停，重进并成功绑定新输出后从原位置续播。手动暂停、停止、播放失败或播放到结尾后不会自动播放。退出应用后会话结束。
+**PlayPlugin 已完成快进落点和跨页音频恢复验收。** 片尾快进后立即返回主页，再进入播放器会看到末帧并保持暂停。正常播放中离页会暂停，重进并成功绑定新输出后从原位置续播。手动暂停、停止、播放失败或播放结束后不会自动播放。退出应用后会话结束。
+
+**下一步是验证三平台 CI。** 本地已修复远端运行 #51 的解析错误，尚未推送。集成时按第 6 节选择验证方式，并记录实际运行的提交号。
 
 | 接手事项 | 结论 | 入口 |
 |---|---|---|
 | 页面与播放会话 | 插件持有会话，页面可销毁。产品行为已确定并有回归测试 | [设计](superpowers/specs/2026-08-30-playplugin-persistent-session-design.md) · [实施计划](superpowers/plans/2026-08-30-playplugin-persistent-session.md) · [执行流程](../plugins/PlayPlugin/PlayPluginExecutionFlow.md) |
-| macOS 本地验证 | 提交前 Debug、Release 各 63/63 通过，实机静音往返 320 次 | 第 5.4 节 |
-| 播放验收 | 还需听辨恢复后的声音，并逐帧核对快进落点 | 第 8 节 |
-| 跨平台 | Windows、Linux 缺少默认播放后端，三平台远端 CI 结果未核实 | 第 6、7 节 |
-| 发布 | 已验证的本地 DMG 带旧提交标识和 `dirty` 标记，正式发布需从干净的匹配标签重建 | 第 5.3、5.4 节 |
+| macOS 本地验证 | 本轮 Debug、Release 各 63/63 通过，另有上轮 320 次静音往返记录 | 第 5.4、5.5 节 |
+| 播放验收 | 已核对快进目标帧、末帧、重进状态及音视频和纯音频的系统回录 | 第 5.5 节 |
+| 跨平台 | Windows、Linux 缺少默认播放后端。远端工作流解析失败，本地已修，待三平台运行 | 第 6、7 节 |
+| 发布 | 本地验收包带 `dirty` 标记。远端已有 `v1.0.0`，下次正式发布需确定新版本 | 第 5.5、6 节 |
 
 ### 交接时的 Git 快照
 
-以下数据来自本地引用，本轮未联网刷新。以固定提交为比较基准，后续文档提交不计入代码差异。
+本轮验收时已执行 `git fetch --all --prune`。以下计数包含本次交接文档提交。单独核对代码和工作流时，可用本文的父提交 `467f5b4` 作为固定基准。
 
-- 从 `origin/feature`（`5d28d39`）到本次交接，依次提交了构建配置修复 `05d5d78`、跨页会话实现 `2308f5e`、设计与实施文档 `342c5b8` 和本文。本轮未推送。
-- `2308f5e` 相对 `develop` 和 `origin/develop`（均为 `80801f3`）领先 76 个提交、落后 2 个。`develop` 独有的 `261dfab` 和 `80801f3` 均为合并提交，各自文件树与第二父提交相同，未发现需要补入的独有源码。
-- 合并前按第 9 节刷新引用、重新检查差异和目标分支规则。若仍只有上述合并历史，可按团队策略决定是否合并，避免为同步历史重写已共享的分支。
+- 相对 `origin/feature`（`5d28d39`）领先 7 个提交、落后 0 个。上轮到 `d248275` 为止有 4 个提交，本轮新增播放修复 `6a388b0`、CI 修复 `467f5b4` 和本文。
+- 相对 `origin/develop`（`80801f3`）领先 81 个、落后 2 个。对方独有的 `261dfab` 和 `80801f3` 均为合并提交，各自文件树与第二父提交相同，未发现需要补入的独有源码。
+- 合并前按第 9 节刷新引用并复核目标分支规则。本轮未推送、未改标签。
 
 ## 2. 已完成的功能与修复
 
@@ -31,6 +33,7 @@
 - 没有打开媒体、时长未知或已到结尾时不发起快进。目标限制在 `[0, duration]`，处理极端 `qint64` 输入。
 - 连续点击从最近目标累加。仅最新定位完成事件可解除等待，期间拒绝旧位置回调。新打开、停止和错误会重置等待状态。
 - 逻辑 EOF 同时禁止按钮和引擎正向定位。内部状态先于通知更新，防止同步错误或通知重入将旧状态写回。
+- `6a388b0` 修复了剩余时长不足 3 秒时的末帧预览和跨页续播。播放中定位会携带当前播放意图，避免旧 EOF 被过滤后界面一直显示播放中。暂停定位到已知片尾时只显示一次末帧。复现步骤和验收数据见第 5.5 节。
 
 代码见 [PlaybackSeek.h](../plugins/PlayPlugin/src/playback/PlaybackSeek.h)、[PlaybackSeek.cpp](../plugins/PlayPlugin/src/playback/PlaybackSeek.cpp)和[定位测试](../tests/tst_playplugin_playback_seek.cpp)。
 
@@ -197,9 +200,9 @@ python3 tools/verify.py --stage-dir build-release/_package_macos/PluginBasedApp.
 
 打包器在归档前自动运行 [tools/verify.py](../tools/verify.py)。配置见 [tools/package.json](../tools/package.json)。
 
-### 5.4 2026-12-12 本地验收记录
+### 5.4 跨页会话提交前的本地验收记录
 
-以下为 `2308f5e` 代码提交前在 macOS arm64、Qt 6.8.3 上的验证记录。实测使用当时含未提交代码的工作区。此次文档更新复核了已有日志、DMG 摘要及构建身份，并重新运行了第 5.3 节的包依赖检查，未重新构建或运行完整测试。
+以下为 `2308f5e` 代码提交前在 macOS arm64、Qt 6.8.3 上的验证记录。片尾和音频的后续验收见第 5.5 节。
 
 | 检查 | 结果与范围 |
 |---|---|
@@ -227,9 +230,34 @@ python3 tools/verify.py --stage-dir build-release/_package_macos/PluginBasedApp.
 
 若 macOS ARM64 上 Qt 测试提示 `Incompatible processor ... neon`，先检查执行环境是否限制了 `sysctl`。此前同一二进制在允许查询处理器能力的本机终端通过。
 
+### 5.5 2026-12-12 快进、末帧与音频恢复验收
+
+**快进落点。** 本地 Qt 驱动载入实际插件，用鼠标事件点击快进按钮、拖动进度条，从窗口画面读取二进制帧号。样本为 20 秒、25 fps 的 H.264 视频，共 500 帧，从 0 编号。普通定位取时间戳不早于目标的第一帧，片尾取第 499 帧。驱动和生成的样本位于本机临时目录，未纳入仓库。
+
+| Metal 音视频样本 | 请求位置 | 期望帧与实测帧 |
+|---|---:|---:|
+| 正常播放中快进 | 3437 ms | 86 |
+| 暂停拖动 | 5434 ms | 136 |
+| 暂停快进 | 8434 ms | 211 |
+| 连点两次并重进 | 14434 ms | 361 |
+| 1.5 倍速快进 | 17722 ms | 444 |
+| 剩余不足 3 秒快进 | 20000 ms | 499 |
+
+Metal 音视频、OpenGL CPU 帧音视频和 Metal 纯视频各跑 5 组，共 15 组通过，30 次帧号核对全部一致。每种路径包含一组常规操作和四组片尾快进，分别覆盖播放中、已暂停、点击后立即离页和模拟旧 EOF 排队。最后一组先定位到距结束 500 ms 处，再阻塞 GUI 线程 950 ms，恢复事件处理前点击快进。到片尾后位置不超过时长，按钮禁用，重进保持暂停。播放中正常排空只通知一次结束，暂停预览不会额外发出结束事件。
+
+- [解码工作线程](../sdk/media_core/src/DecodeWorker.cpp)在暂停定位到已知片长时保留末帧。AAC 填充样本先确认定位时仍交付视频末帧。普通暂停定位仍过滤目标前帧。见[真实 MOV 回归](../sdk/media_core/tests/tst_media_core_playback_worker.cpp)。
+- [运行时](../sdk/media_playback_runtime/src/RuntimePlayer.cpp)允许播放中定位后立即暂停时预览一次，等待呈现器的后续帧保持挂起。纯视频预览建立暂停时钟，恢复后可立即切速。见[时序回归](../sdk/media_playback_runtime/tests/tst_runtime_player_mock.cpp)。
+- [适配器](../plugins/PlayPlugin/src/playback/SdkPlaybackAdapter.cpp)在旧 EOF 排队期间按当前播放意图发起定位。[引擎](../plugins/PlayPlugin/src/playback/PlayerEngine.cpp)限制时钟读数，并在已到片尾时阻止导航续播。见[会话回归](../tests/tst_playplugin_session.cpp)。
+
+**音频恢复。** 播放器音量 0.35，取消播放器静音，保持系统音量设置。分别播放带 AAC 的 MP4 和 PCM WAV，听辨系统输出回录并按 25 ms 窗口检查振幅。两者在主页均有约 0.8 秒静音，重进只恢复一次。离开前的 440、554、659 Hz 和恢复后的 880、740、587 Hz 顺序正确，未听到重叠或重复音轨。手动暂停、停止及自然结束后重进均保持无声。回录不覆盖扬声器的物理输出。
+
+**构建与回归。** macOS arm64、Qt 6.8.3 下 Debug 和 Release 各 63/63 通过。`playplugin_session`、`playplugin_playback`、`playplugin_sdk_playback_adapter`、`media_sdk_core_playback_worker`、`media_sdk_playback_runtime_player_mock` 各连续通过 20 轮 Debug 测试。旧日志中的呈现计数断言已在 `2308f5e` 改为等待诊断更新。本轮手动启动 Debug 宿主，确认加载两个插件、可进入播放器并正常退出。
+
+**验收包。** `dist/PluginBased-Local-1.0.0-macOS.dmg` 在 `6a388b0` 和 `467f5b4` 提交前生成，包内构建身份仍为 `1.0.0+gd248275d.dirty`，仅供本地验收。通过 `package.sh --skip-build --config` 指定临时配置，仅将归档名和卷标中的名称改为 `PluginBased-Local`，保留第 5.4 节的原归档。独立复核了 169 个二进制文件、本地 ad hoc 签名及 DMG 完整性。SHA-256 为 `b15057aef217f38344c94dc68cdd70b229e1e2905e4b7c822a3ad521b2661342`。未公证、未发布。
+
 ## 6. CI 与发布行为
 
-[GitHub Actions 工作流](../.github/workflows/ci.yml)覆盖 macOS 14、Ubuntu 22.04、Windows Server 2022。**仅推送 `feature` 分支不会触发 push 工作流。** 如需验证该分支，可以创建或更新 PR，或在 Actions 中手动选择该分支运行。
+[GitHub Actions 工作流](../.github/workflows/ci.yml)覆盖 macOS 15、Ubuntu 22.04、Windows Server 2022。**仅推送 `feature` 分支不会触发 push 工作流。** 如需验证该分支，可以创建或更新 PR，或在 Actions 中手动选择该分支运行。
 
 | 触发条件 | 执行内容 |
 |---|---|
@@ -237,7 +265,9 @@ python3 tools/verify.py --stage-dir build-release/_package_macos/PluginBasedApp.
 | 推送到 `main` 或手动 `workflow_dispatch` 选择分支 | Release 构建、CTest、打包和 SHA-256 校验文件 |
 | 推送 `v*` 标签 | 校验标签格式和产品版本，启用正式构建检查。三平台包通过后，由独立任务校验归档和摘要并创建 GitHub Release |
 
-本轮未查询远端工作流或分支保护规则。发布前应核对运行对应的提交、三个平台的结果以及 DMG、tar.gz 和 zip 产物。
+[远端运行 #51](https://github.com/Zacus/PluginBased/actions/runs/32038919628) 对应 `5d28d39`，因任务级 `env` 引用了不可用的 `runner.temp` 而未启动任何作业。`467f5b4` 将四个依赖路径变量移到首个步骤写入 `GITHUB_ENV`，并按 [GitHub 的镜像退役公告](https://github.com/actions/runner-images/issues/13518) 将 macOS 运行器改为 `macos-15`。`actionlint` 和 CI 契约测试已通过，远端尚未运行修复版。
+
+[远端 v1.0.0](https://github.com/Zacus/PluginBased/releases/tag/v1.0.0) 已指向 `61a07c6`。发布新代码时应选用新的产品版本和匹配标签。
 
 ## 7. 已知限制与注意事项
 
@@ -248,11 +278,9 @@ python3 tools/verify.py --stage-dir build-release/_package_macos/PluginBasedApp.
 
 ## 8. 后续工作
 
-1. **补验快进。** 使用带帧号或时间码的真实视频，对比正常播放、暂停拖动、倍速播放和连续点击后的目标帧。在剩余时长不足 3 秒时点击快进，确认到达结尾、按钮禁用且重进不自动播放。
-2. **补验音频。** 在可听音量下分别播放音视频和纯音频。确认回到主页后立即静音，重进仅恢复一次，无重叠或重复音轨。手动暂停、停止和播放结束后重进应保持无声。
-3. **按目标平台安排后端开发。** 若要求 Windows 或 Linux 实际播放，需补齐平台音频输出并接入默认播放链，随后用同一组媒体覆盖播放、离页、恢复、定位、倍速和 EOF。
-4. **集成前核对分支与 CI。** 刷新引用后复核第 1 节的差异。若合并了新提交，重新构建和测试。按第 6 节触发三平台验证并记录对应提交。
-5. **发布前重建。** 在干净且标签与产品版本匹配的检出中，按 [BUILD.md](../BUILD.md#产品版本与构建身份) 启用正式构建校验。执行 Release 构建、CTest、打包和依赖检查，核对包内 `build-info.json` 中的提交、标签与源码状态。
+1. **集成时跑三平台 CI。** 刷新引用并复核第 1 节的差异。推送分支后通过 PR 验证 Debug，通过手动工作流验证 Release。记录运行链接和对应提交，核对 DMG、tar.gz、zip 及校验文件。
+2. **按目标平台安排后端开发。** 若要求 Windows 或 Linux 实际播放，需补齐平台音频输出并接入默认播放链，随后用同一组媒体覆盖播放、离页、恢复、定位、倍速和 EOF。
+3. **发布前重建。** 确定新版本，在干净且标签与产品版本匹配的检出中，按 [BUILD.md](../BUILD.md#产品版本与构建身份) 启用正式构建校验。执行 Release 构建、CTest、打包和依赖检查，核对包内 `build-info.json` 中的提交、标签与源码状态。
 
 ## 9. 常用定位命令
 
@@ -276,6 +304,10 @@ ctest --test-dir build --output-on-failure --no-tests=error \
 # 快进、定位和适配器共 4 项
 ctest --test-dir build --output-on-failure --no-tests=error \
   -R '^playplugin_(regression_checks|playback_seek|pending_seek_requests|sdk_playback_adapter)$'
+
+# 复跑第 5.5 节的 5 项时序回归，每项连续 20 轮
+ctest --test-dir build --output-on-failure --no-tests=error --repeat until-fail:20 \
+  -R '^(playplugin_(session|playback|sdk_playback_adapter)|media_sdk_(core_playback_worker|playback_runtime_player_mock))$'
 ```
 
 遇到离页或重进问题，先检查 `PluginPage` 的激活通知、`PlayPluginSession` 的续播意图及输出绑定。若媒体状态异常，再沿第 4.3 节的调用链核对会话、命令和时间线编号。画面异常时同时核对 presenter 的绑定编号与内容编号。
