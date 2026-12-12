@@ -570,10 +570,12 @@ def test_runtime_resource_verifier_rejects_incomplete_bundle(verifier) -> None:
               '{"plugins":["DummyPlugin","PlayPlugin"]}')
         write(bundle / "Contents" / "PlugIns" / "DummyPlugin.json")
         write(bundle / "Contents" / "PlugIns" / "PlayPlugin.json")
-        write(bundle / "Contents" / "PlugIns" / "libDummyPlugin.dylib")
+        write(bundle / "Contents" / "PlugIns" / "libDummyPlugin.so")
         write(bundle / "Contents" / "PlugIns" / "libPlayPlugin.dylib")
         write(bundle / "Contents" / "Resources" / "themes" / "dark.json")
 
+        assert any("PlayPlugin" in issue for issue in verifier.scan_runtime_resources(bundle))
+        write(bundle / "Contents" / "PlugIns" / "libPlayPlugin.so")
         assert verifier.scan_runtime_resources(bundle) == []
 
         (bundle / "Contents" / "PlugIns" / "PlayPlugin.json").unlink()
@@ -630,12 +632,14 @@ def test_linux_verifier_accepts_bundle_resolution_and_rejects_host_resolution(ve
         binary.chmod(0o755)
         write(stage / "elsewhere/libMissing.so")
 
+        system_qt = "/usr/lib/x86_64-linux-gnu/libQt6Multimedia.so.6"
+        libc = "/lib/x86_64-linux-gnu/libc.so.6"
         with mock.patch.object(verifier.platform, "system", return_value="Linux"), \
              mock.patch.object(
                  verifier,
                  "get_direct_deps",
                  side_effect=lambda path: (
-                     [str(bundled), str(host), "libMissing.so"]
+                     [str(bundled), str(host), "libMissing.so", system_qt, libc]
                      if path == binary else []
                  ),
              ):
@@ -645,6 +649,40 @@ def test_linux_verifier_accepts_bundle_resolution_and_rejects_host_resolution(ve
         assert not any(str(bundled) in issue for issue in issues)
         assert any(str(host) in issue for issue in issues)
         assert any("libMissing.so" in issue for issue in issues)
+        assert any(system_qt in issue for issue in issues)
+        assert not any(libc in issue for issue in issues)
+
+
+def test_linux_deploy_uses_build_kit_even_if_ldd_finds_host_qt(deploy) -> None:
+    with tempfile.TemporaryDirectory() as temporary:
+        root = Path(temporary)
+        kit = root / "kit/lib"
+        soname = "libQt6Multimedia.so.6"
+        write(kit / soname, "kit")
+        binary = root / "bin/PluginBasedApp"
+        write(binary)
+        output = f"{soname} => /usr/lib/x86_64-linux-gnu/{soname} (0x1234)\n"
+        with mock.patch.object(deploy, "run", return_value=subprocess.CompletedProcess(
+                ["ldd"], 0, stdout=output)):
+            dependencies = deploy.read_linux_runtime_dependencies(binary, kit)
+            try:
+                deploy.read_linux_runtime_dependencies(binary, root / "empty-kit")
+            except RuntimeError as error:
+                assert soname in str(error)
+            else:
+                raise AssertionError("A host Qt must not replace a missing kit library")
+        assert dependencies == [str(kit / soname)]
+        assert not deploy.is_linux_system_dependency(f"/usr/lib/{soname}")
+        assert deploy.is_linux_system_dependency("/lib/x86_64-linux-gnu/libc.so.6")
+
+
+def test_linux_verifier_checks_packaged_rpath(verifier) -> None:
+    with mock.patch.dict(os.environ, {"LD_LIBRARY_PATH": "/opt/Qt/lib"}), \
+         mock.patch.object(subprocess, "check_output", return_value="") as run:
+        verifier._deps_linux(Path("PluginBasedApp"))
+    environment = run.call_args.kwargs["env"]
+    assert "LD_LIBRARY_PATH" not in environment
+    assert environment["LC_ALL"] == "C"
 
 
 def test_windows_verifier_resolves_packaged_dll_names(verifier) -> None:
@@ -704,6 +742,43 @@ def test_verifier_requires_working_tools_and_loadable_plugins(verifier) -> None:
             write(plugins / "platforms" / platform)
             write(plugins / "multimedia" / backend)
             assert verifier.scan_runtime_resources(stage) == []
+            write(binary.parent / "plugins.json", '{"plugins":["PlayPlugin"]}')
+            write(plugins / "PlayPlugin.json")
+            correct, wrong = "PlayPlugin.dll", "libPlayPlugin.so"
+            if system == "Linux":
+                correct, wrong = wrong, correct
+            write(plugins / wrong)
+            assert any("PlayPlugin" in issue for issue in verifier.scan_runtime_resources(stage))
+            write(plugins / correct)
+            assert verifier.scan_runtime_resources(stage) == []
+
+
+def test_windows_setup_uses_current_python_without_python3_alias(setup) -> None:
+    with tempfile.TemporaryDirectory() as temporary:
+        home = Path(temporary)
+        kit = home / "Qt" / setup.QT_VERSION / "msvc2022_64"
+        python = home / ".cache/pluginbased" / f"aqtinstall-{setup.AQTINSTALL_VERSION}/Scripts/python.exe"
+        write(python)
+        with mock.patch.object(setup.platform, "system", return_value="Windows"), \
+             mock.patch.object(Path, "home", return_value=home), \
+             mock.patch.object(shutil, "which", return_value=None), \
+             mock.patch.object(setup, "qt_is_ready", side_effect=[False, True]), \
+             mock.patch.object(setup, "run") as run:
+            setup.ensure_qt(kit, install=True)
+        assert run.call_args.args[0][:4] == [str(python), "-m", "aqt", "install-qt"]
+
+
+def test_environment_check_never_installs_dependencies(setup) -> None:
+    with tempfile.TemporaryDirectory() as temporary:
+        root = Path(temporary)
+        with mock.patch.object(sys, "argv", ["setup", "--check-only"]), \
+             mock.patch.object(setup, "default_roots", return_value=(root / "vcpkg", root / "qt")), \
+             mock.patch.object(setup, "require_command"), \
+             mock.patch.object(sys, "stderr"), \
+             mock.patch.object(setup, "run") as run:
+            assert setup.main() == 1
+            run.assert_not_called()
+        assert not list(root.iterdir())
 
 
 def test_partial_qt_install_is_not_ready(setup) -> None:
@@ -1017,9 +1092,13 @@ def main() -> None:
     test_verifier_rejects_existing_host_absolute_dependency(verifier)
     test_universal_macho_architecture_headers_are_not_dependencies(deploy, verifier)
     test_linux_verifier_accepts_bundle_resolution_and_rejects_host_resolution(verifier)
+    test_linux_deploy_uses_build_kit_even_if_ldd_finds_host_qt(deploy)
+    test_linux_verifier_checks_packaged_rpath(verifier)
     test_windows_verifier_resolves_packaged_dll_names(verifier)
     test_verifier_requires_working_tools_and_loadable_plugins(verifier)
     test_partial_qt_install_is_not_ready(setup)
+    test_windows_setup_uses_current_python_without_python3_alias(setup)
+    test_environment_check_never_installs_dependencies(setup)
     test_old_macos_deployment_is_cleaned_before_repackaging(deploy)
     test_macos_packaging_uses_isolated_staging_bundle(deploy)
     test_platform_staging_directory_is_persistent_and_clean(deploy)

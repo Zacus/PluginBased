@@ -71,9 +71,9 @@ def vcpkg_is_ready(vcpkg_root: Path) -> bool:
     )
 
 
-def ensure_vcpkg(vcpkg_root: Path, *, install: bool) -> None:
+def ensure_vcpkg(vcpkg_root: Path, *, install: bool, validate_baseline: bool) -> None:
     if vcpkg_is_ready(vcpkg_root):
-        if install:
+        if validate_baseline:
             if not (vcpkg_root / ".git").is_dir():
                 raise SetupError(
                     f"现有 VCPKG_ROOT 不是 Git checkout，无法解析 builtin-baseline: {vcpkg_root}"
@@ -115,7 +115,6 @@ def ensure_qt(qt_root: Path, *, install: bool) -> None:
     if not install:
         raise SetupError(f"Qt {QT_VERSION} 未准备完成: {qt_root}")
 
-    require_command("python3")
     host, architecture, expected_kit_directory = qt_platform_settings()
     if qt_root.name != expected_kit_directory or qt_root.parent.name != QT_VERSION:
         raise SetupError(
@@ -174,8 +173,8 @@ def main() -> int:
         default_vcpkg_root, default_qt_root = default_roots()
         vcpkg_root = (args.vcpkg_root or default_vcpkg_root).expanduser().resolve()
         qt_root = (args.qt_root or default_qt_root).expanduser().resolve()
-        install = not args.no_install
-        ensure_vcpkg(vcpkg_root, install=install)
+        install = not (args.check_only or args.no_install)
+        ensure_vcpkg(vcpkg_root, install=install, validate_baseline=not args.no_install)
         ensure_qt(qt_root, install=install)
         downloads_root = resolve_downloads_root(vcpkg_root)
         if not args.check_only:

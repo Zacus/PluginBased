@@ -67,6 +67,18 @@ def is_windows_system_dependency(dependency: str) -> bool:
     return name in WINDOWS_SYSTEM_DLLS or name.startswith(("api-ms-win-", "ext-ms-win-"))
 
 
+def is_linux_qt_library(dependency: str) -> bool:
+    return re.fullmatch(r"libQt6[^/]+\.so(?:\.\d+)*", Path(dependency).name) is not None
+
+
+def is_linux_system_dependency(dependency: str) -> bool:
+    # A distro Qt must not mask a missing library from the pinned Qt kit.
+    return not is_linux_qt_library(dependency) and (
+        dependency.startswith(tuple(SYSTEM_LIB_PREFIXES["Linux"]))
+        or Path(dependency).name.startswith(("linux-vdso", "ld-linux"))
+    )
+
+
 def get_direct_deps(binary: Path) -> list[str]:
     """获取二进制的直接动态库依赖名称列表。"""
     sys_name = platform.system()
@@ -96,8 +108,12 @@ def parse_otool_dependencies(output: str) -> list[str]:
     return dependencies
 
 def _deps_linux(binary: Path) -> list[str]:
+    # Verify the packaged RPATH without fallback to a developer's Qt installation.
+    environment = {**os.environ, "LC_ALL": "C"}
+    environment.pop("LD_LIBRARY_PATH", None)
     out = subprocess.check_output(["ldd", str(binary)],
-                                  stderr=subprocess.PIPE, text=True, errors="replace")
+                                  stderr=subprocess.PIPE, text=True, errors="replace",
+                                  env=environment)
     return parse_ldd_dependencies(out)
 
 
@@ -132,6 +148,8 @@ def _deps_windows(binary: Path) -> list[str]:
 def is_system_lib(dep: str) -> bool:
     """判断依赖是否是操作系统提供的系统库（无需打包）。"""
     sys_name = platform.system()
+    if sys_name == "Linux":
+        return is_linux_system_dependency(dep)
     prefixes = SYSTEM_LIB_PREFIXES.get(sys_name, [])
     # @rpath / @executable_path / @loader_path 都是相对引用，由包内文件提供
     if dep.startswith("@"):
@@ -139,9 +157,6 @@ def is_system_lib(dep: str) -> bool:
     for prefix in prefixes:
         if dep.startswith(prefix):
             return True
-    # Linux vDSO
-    if "linux-vdso" in dep or "ld-linux" in dep:
-        return True
     if sys_name == "Windows":
         return is_windows_system_dependency(dep)
     return False
@@ -298,14 +313,12 @@ def scan_runtime_resources(stage_dir: Path) -> list[str]:
         if not metadata.is_file():
             issues.append(f"  缺失插件元数据: {metadata.relative_to(stage_dir)}")
 
-        library_names = (
-            f"lib{plugin_name}.so",
-            f"lib{plugin_name}.dylib",
-            f"{plugin_name}.dll",
-        )
-        if not any((plugin_dir / name).is_file() for name in library_names):
+        # Match PluginDiscovery's filters. macOS MODULE targets also use .so.
+        suffix = ".dll" if executable.suffix == ".exe" else ".so"
+        library = f"{plugin_name}{suffix}"
+        if not any((plugin_dir / name).is_file() for name in (library, f"lib{library}")):
             issues.append(
-                f"  缺失插件二进制: {plugin_dir.relative_to(stage_dir)}/{plugin_name}"
+                f"  缺失插件二进制: {plugin_dir.relative_to(stage_dir)}/{library} 或 lib{library}"
             )
 
     if not theme_dir.is_dir() or not any(theme_dir.glob("*.json")):

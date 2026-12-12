@@ -229,7 +229,7 @@ Python 标准库。
 ### 产品版本与构建身份
 
 产品版本只有一个人工维护来源：根目录 `CMakeLists.txt` 中的
-`project(PluginBased VERSION 1.0.0)`。发布下一版本时只修改这里；
+`project(PluginBased VERSION …)`。发布下一版本时只修改这里；
 `./package.sh --version`、平台原生版本字段、应用“关于”窗口和包名都会读取该值。
 
 配置和构建会生成以下文件，它们属于构建输出，不应提交：
@@ -243,7 +243,7 @@ Python 标准库。
 ```bash
 cmake --preset release --fresh \
   -DPLUGINBASED_OFFICIAL_BUILD=ON \
-  -DPLUGINBASED_EXPECTED_TAG=v1.0.0
+  -DPLUGINBASED_EXPECTED_TAG="v$(./package.sh --version)"
 ```
 
 严格校验会拒绝未知提交、dirty 工作树、错误 tag 或 tag/产品版本不一致。构建身份

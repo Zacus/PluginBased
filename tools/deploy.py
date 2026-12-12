@@ -27,9 +27,11 @@ from pathlib import Path
 from typing import Callable, NamedTuple, Optional
 
 if __package__:
-    from .verify import is_windows_system_dependency, parse_ldd_dependencies
+    from .verify import (is_linux_qt_library, is_linux_system_dependency,
+                         is_windows_system_dependency, parse_ldd_dependencies)
 else:
-    from verify import is_windows_system_dependency, parse_ldd_dependencies
+    from verify import (is_linux_qt_library, is_linux_system_dependency,
+                        is_windows_system_dependency, parse_ldd_dependencies)
 
 # ── 日志（CI 友好，带颜色，可通过 NO_COLOR 关闭）─────────────────────────────
 _USE_COLOR = sys.stdout.isatty() and os.environ.get("NO_COLOR") != "1"
@@ -253,8 +255,7 @@ def _deps_linux(binary: Path) -> list[Path]:
             if Path(dependency).is_absolute() and Path(dependency).exists()]
 
 def _deps_windows(binary: Path) -> list[Path]:
-    result = run(["dumpbin", "/dependents", str(binary)], capture=True, check=False)
-    return [Path(dependency) for dependency in parse_dumpbin_dependencies(result.stdout)]
+    return [Path(dependency) for dependency in read_windows_runtime_dependencies(binary)]
 
 
 def parse_dumpbin_dependencies(output: str) -> list[str]:
@@ -267,26 +268,27 @@ def parse_dumpbin_dependencies(output: str) -> list[str]:
     return dependencies
 
 
-def read_linux_runtime_dependencies(binary: Path) -> list[str]:
-    result = run(["ldd", str(binary)], capture=True, check=False)
+def read_linux_runtime_dependencies(binary: Path, qt_lib_dir: Path) -> list[str]:
+    result = run(["ldd", str(binary)], capture=True, check=False,
+                 env={**os.environ, "LC_ALL": "C", "LD_LIBRARY_PATH": str(qt_lib_dir)})
     if result.returncode != 0:
         raise RuntimeError(f"ldd failed for runtime binary: {binary}")
-    return parse_ldd_dependencies(result.stdout)
+    dependencies = parse_ldd_dependencies(result.stdout)
+    for index, dependency in enumerate(dependencies):
+        if is_linux_qt_library(dependency):
+            library = qt_lib_dir / Path(dependency).name
+            if not library.is_file():
+                raise RuntimeError(f"Qt kit is missing {library.name} required by {binary}")
+            dependencies[index] = str(library)
+    return dependencies
 
 
 def read_windows_runtime_dependencies(binary: Path) -> list[str]:
-    result = run(["dumpbin", "/dependents", str(binary)], capture=True, check=False)
+    result = run(["dumpbin", "/dependents", str(binary)], capture=True, check=False,
+                 errors="replace")
     if result.returncode != 0:
         raise RuntimeError(f"dumpbin failed for runtime binary: {binary}")
     return parse_dumpbin_dependencies(result.stdout)
-
-
-def is_linux_system_dependency(dependency: str) -> bool:
-    return (
-        "linux-vdso" in dependency
-        or "ld-linux" in dependency
-        or dependency.startswith(("/lib/", "/lib64/", "/usr/lib/", "/usr/lib64/"))
-    )
 
 
 def windows_crt_directories() -> list[Path]:
@@ -1151,7 +1153,7 @@ def package_linux(
     copied = copy_runtime_dependency_closure(
         initial_binaries,
         lib_dir,
-        read_linux_runtime_dependencies,
+        lambda binary: read_linux_runtime_dependencies(binary, qt_paths.libraries),
         runtime_dependency_search_roots(build_dir, qt_paths),
         is_linux_system_dependency,
     )

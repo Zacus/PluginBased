@@ -76,8 +76,11 @@ private slots:
 
     void shortAudioTail()
     {
-        if (QMediaDevices::defaultAudioOutput().isNull())
+        if (QMediaDevices::defaultAudioOutput().isNull()) {
+            QVERIFY2(!qEnvironmentVariableIntValue("PLUGINBASED_REQUIRE_AUDIO_DEVICE"),
+                     "Required audio output disappeared before the short audio tail test");
             QSKIP("No default audio output for the short audio tail test");
+        }
 
         using namespace std::chrono_literals;
         QtAudioOutput output;
@@ -110,8 +113,11 @@ private slots:
         QFETCH(bool, hasVideo);
         QFETCH(bool, hasAudio);
         QFETCH(int, sampleRate);
-        if (hasAudio && QMediaDevices::defaultAudioOutput().isNull())
+        if (hasAudio && QMediaDevices::defaultAudioOutput().isNull()) {
+            QVERIFY2(!qEnvironmentVariableIntValue("PLUGINBASED_REQUIRE_AUDIO_DEVICE"),
+                     "Required audio output disappeared before the PCM playback test");
             QSKIP("No default audio output for the PCM playback test");
+        }
 
         QTemporaryDir directory;
         QVERIFY(directory.isValid());
