@@ -336,8 +336,7 @@ struct RuntimePlayer::Impl {
             playbackRequested = true;
             paused = false;
             fallbackPending = false;
-            pausedSeekPrerollPending = false;
-            pausedSeekPrerollReserved = false;
+            seekPreview = SeekPreview::None;
             audioEofSeen = false;
             videoEofSeen = false;
             eofNotificationSent = false;
@@ -507,8 +506,6 @@ struct RuntimePlayer::Impl {
                 pauseOutput = result.ok() && paused;
             } else if (result.ok()) {
                 paused = false;
-                pausedSeekPrerollPending = false;
-                pausedSeekPrerollReserved = false;
                 resumeSeekGapClockLocked();
                 scheduler.resume();
             } else {
@@ -541,8 +538,7 @@ struct RuntimePlayer::Impl {
             }
 
             fallbackPending = false;
-            pausedSeekPrerollPending = true;
-            pausedSeekPrerollReserved = false;
+            seekPreview = SeekPreview::AwaitingFrame;
         }
 
         resumeAudioIfRequested({ completedSessionId, completedGeneration });
@@ -627,8 +623,8 @@ struct RuntimePlayer::Impl {
             nextGeneration = ++generation;
             playbackRequested = !paused;
             fallbackPending = false;
-            pausedSeekPrerollPending = paused;
-            pausedSeekPrerollReserved = false;
+            // A pause may arrive after seek() but before the first video frame.
+            seekPreview = SeekPreview::AwaitingFrame;
             audioEofSeen = false;
             videoEofSeen = false;
             eofNotificationSent = false;
@@ -672,8 +668,7 @@ struct RuntimePlayer::Impl {
             resumingGeneration = 0;
             paused = false;
             fallbackPending = false;
-            pausedSeekPrerollPending = false;
-            pausedSeekPrerollReserved = false;
+            seekPreview = SeekPreview::None;
             seekClockAnchor.clear();
             seekGapClock = {};
             audioProcessingFailedGeneration = 0;
@@ -1309,26 +1304,19 @@ struct RuntimePlayer::Impl {
 
     void processVideoFrame(RuntimeVideoFrame queuedFrame)
     {
-        if (!isCurrent(queuedFrame.sessionId, queuedFrame.generation))
-            return;
-        const bool pausedPreroll = isPausedSeekPreroll(queuedFrame.sessionId, queuedFrame.generation);
-        if (!pausedPreroll && !waitUntilUnpaused(queuedFrame.sessionId, queuedFrame.generation))
-            return;
-
         while (true) {
+            if (!waitForVideoPlayback(queuedFrame.sessionId, queuedFrame.generation))
+                return;
             auto clock = config.audioClockEnabled
                 ? effectivePlaybackClock(queuedFrame.generation)
                 : ClockSnapshot {};
-            const auto decision = pausedPreroll
-                ? VideoScheduleDecision {
-                    .action = VideoScheduleAction::Render,
-                    .lateness = std::chrono::microseconds { 0 },
-                    .waitTime = std::chrono::microseconds { 0 },
-                }
-                : decideFrame(queuedFrame.frame.pts(), clock, queuedFrame.generation);
+            const auto decision = decideFrame(queuedFrame, clock);
             if (decision.action == VideoScheduleAction::Drop) {
                 std::lock_guard lock(m_mutex);
-                ++diagnostics.videoDroppedLate;
+                if (isCurrentLocked(queuedFrame.sessionId, queuedFrame.generation)) {
+                    seekPreview = SeekPreview::None;
+                    ++diagnostics.videoDroppedLate;
+                }
                 return;
             }
 
@@ -1394,8 +1382,7 @@ struct RuntimePlayer::Impl {
                         ++diagnostics.nativePresented;
                     else
                         ++diagnostics.cpuPresented;
-                    if (pausedPreroll)
-                        completePausedSeekPrerollLocked(frameSessionId, frameGeneration);
+                    seekPreview = SeekPreview::None;
                 }
             }
             if (trackFailed)
@@ -1406,22 +1393,29 @@ struct RuntimePlayer::Impl {
         }
     }
 
-    VideoScheduleDecision decideFrame(
-        std::chrono::microseconds pts,
-        ClockSnapshot clock,
-        Generation frameGeneration)
+    VideoScheduleDecision decideFrame(const RuntimeVideoFrame& frame, ClockSnapshot clock)
     {
         std::lock_guard lock(m_mutex);
-        return scheduler.decide(pts, clock, frameGeneration);
+        if (!isCurrentLocked(frame.sessionId, frame.generation))
+            return { .action = VideoScheduleAction::Drop };
+        // For video-only playback the preview itself anchors the paused clock.
+        if (config.audioClockEnabled && paused && seekPreview == SeekPreview::Reserved)
+            return { .action = VideoScheduleAction::Render };
+        return scheduler.decide(frame.frame.pts(), clock, frame.generation);
     }
 
-    bool waitUntilUnpaused(SessionId checkedSessionId, Generation checkedGeneration)
+    bool canPresentVideoLocked() const
+    {
+        return !paused || seekPreview == SeekPreview::Reserved;
+    }
+
+    bool waitForVideoPlayback(SessionId checkedSessionId, Generation checkedGeneration)
     {
         std::unique_lock lock(m_mutex);
         m_controlChanged.wait(lock, [this, checkedSessionId, checkedGeneration]() {
-            return !running || !isCurrentLocked(checkedSessionId, checkedGeneration) || !paused;
+            return !isCurrentLocked(checkedSessionId, checkedGeneration) || canPresentVideoLocked();
         });
-        return running && isCurrentLocked(checkedSessionId, checkedGeneration);
+        return isCurrentLocked(checkedSessionId, checkedGeneration);
     }
 
     bool waitForFrameTime(
@@ -1433,33 +1427,18 @@ struct RuntimePlayer::Impl {
         m_controlChanged.wait_for(lock, waitTime, [this, checkedSessionId, checkedGeneration]() {
             return !running || !isCurrentLocked(checkedSessionId, checkedGeneration) || paused;
         });
-        while (running && paused && isCurrentLocked(checkedSessionId, checkedGeneration))
-            m_controlChanged.wait(lock);
         return running && isCurrentLocked(checkedSessionId, checkedGeneration);
     }
 
     bool waitForPresentCapacity(SessionId checkedSessionId, Generation checkedGeneration)
     {
         std::unique_lock lock(m_mutex);
-        while (running
-            && isCurrentLocked(checkedSessionId, checkedGeneration)
-            && !presentTracker.hasCapacity()) {
-            m_presentCapacityChanged.wait(lock, [this, checkedSessionId, checkedGeneration]() {
-                    return !running
-                        || !isCurrentLocked(checkedSessionId, checkedGeneration)
-                        || presentTracker.hasCapacity();
-                });
-        }
-        return running && isCurrentLocked(checkedSessionId, checkedGeneration);
-    }
-
-    bool isPausedSeekPreroll(SessionId checkedSessionId, Generation checkedGeneration) const
-    {
-        std::lock_guard lock(m_mutex);
-        return running
-            && isCurrentLocked(checkedSessionId, checkedGeneration)
-            && paused
-            && pausedSeekPrerollPending;
+        // A pause may overtake a frame waiting for a previous presentation.
+        m_presentCapacityChanged.wait(lock, [this, checkedSessionId, checkedGeneration]() {
+            return !isCurrentLocked(checkedSessionId, checkedGeneration)
+                || (canPresentVideoLocked() && presentTracker.hasCapacity());
+        });
+        return isCurrentLocked(checkedSessionId, checkedGeneration);
     }
 
     void markEof(bool audio, SessionId checkedSessionId, Generation checkedGeneration)
@@ -1594,20 +1573,11 @@ struct RuntimePlayer::Impl {
             return RuntimeFramePushStatus::RejectedGeneration;
         if (fallbackPending)
             return RuntimeFramePushStatus::Closed;
-        if (paused) {
-            if (!pausedSeekPrerollPending || pausedSeekPrerollReserved)
-                return RuntimeFramePushStatus::Cancelled;
-            pausedSeekPrerollReserved = true;
-        }
+        if (paused && seekPreview != SeekPreview::AwaitingFrame)
+            return RuntimeFramePushStatus::Cancelled;
+        if (seekPreview == SeekPreview::AwaitingFrame)
+            seekPreview = SeekPreview::Reserved;
         return RuntimeFramePushStatus::Accepted;
-    }
-
-    void completePausedSeekPrerollLocked(SessionId checkedSessionId, Generation checkedGeneration)
-    {
-        if (!isCurrentLocked(checkedSessionId, checkedGeneration))
-            return;
-        pausedSeekPrerollPending = false;
-        pausedSeekPrerollReserved = false;
     }
 
     bool isCurrent(SessionId checkedSessionId, Generation checkedGeneration) const
@@ -1702,8 +1672,9 @@ struct RuntimePlayer::Impl {
     bool playbackRequested = false;
     bool paused = false;
     bool fallbackPending = false;
-    bool pausedSeekPrerollPending = false;
-    bool pausedSeekPrerollReserved = false;
+    // Under m_mutex, only the first video frame of a seek may render while paused.
+    enum class SeekPreview { None, AwaitingFrame, Reserved };
+    SeekPreview seekPreview = SeekPreview::None;
     bool audioEofSeen = false;
     bool videoEofSeen = false;
     bool eofNotificationSent = false;

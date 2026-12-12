@@ -274,7 +274,7 @@ void DecodeWorker::handleCommand(Command command, WorkerStopToken stopToken)
         break;
     case CommandType::Pause:
     {
-        const bool finishSeek = m_playing && m_seekGate && !m_seekGate->completionSent();
+        const bool finishSeek = m_playing && needsPlayingSeekPreroll();
         m_playing = false;
         emitState(PlayerState::Paused);
         // A pause can arrive between starting a seek (including a rate change)
@@ -407,6 +407,18 @@ void DecodeWorker::decodeUntilBlocked(WorkerStopToken stopToken)
     }
 }
 
+bool DecodeWorker::needsPlayingSeekPreroll() const
+{
+    if (!m_seekGate)
+        return false;
+    if (!m_seekGate->completionSent())
+        return true;
+
+    // 定位到片长时，音频填充样本可能先确认请求。保留该确认，继续取视频直到尾帧可交付。
+    return m_seekGate->allowsVideoTailFallback() && !m_seekGate->firstVideoPts()
+        && m_media.info.duration.count() > 0 && m_seekGate->completionPosition() == m_media.info.duration;
+}
+
 void DecodeWorker::decodeSeekPreroll(WorkerStopToken stopToken, bool finishPlayingSeek)
 {
     if (!m_hasMedia)
@@ -425,12 +437,9 @@ void DecodeWorker::decodeSeekPreroll(WorkerStopToken stopToken, bool finishPlayi
     bool delivered = false;
     auto packet = makePacket();
 
-    while (!stopToken.stop_requested() && m_hasMedia && !m_playing && !delivered)
+    while (!stopToken.stop_requested() && m_hasMedia && !m_playing
+           && (finishPlayingSeek ? needsPlayingSeekPreroll() : !delivered))
     {
-        // A paused runtime can cancel the first video push after accepting completion.
-        if (finishPlayingSeek && (!m_seekGate || m_seekGate->completionSent()))
-            return;
-
         Command command;
         if (tryTakeCommand(command))
         {
@@ -477,6 +486,7 @@ void DecodeWorker::decodeSeekPreroll(WorkerStopToken stopToken, bool finishPlayi
             }
         }
         else if (targetAudio
+                 && (!finishPlayingSeek || !m_seekGate->completionSent())
                  && packet->stream_index == m_media.audioStreamIndex
                  && m_media.audioCodecContext)
         {
@@ -559,6 +569,8 @@ void DecodeWorker::beginAccurateSeek(std::chrono::milliseconds position,
     const auto target = std::chrono::duration_cast<std::chrono::microseconds>(position);
     const bool hasAudio = m_media.audioStreamIndex >= 0 && m_media.audioCodecContext;
     const bool hasVideo = m_media.videoStreamIndex >= 0 && m_media.videoCodecContext;
+    // 暂停时仅定位到已知片长才允许预览尾帧，其他目标仍严格过滤目标前帧。
+    const bool atDuration = position.count() > 0 && position == m_media.info.duration;
     m_pendingSeekTarget = target;
     m_pendingSeekRequestId = requestId;
     m_seekTailVideoFrame.reset();
@@ -568,7 +580,7 @@ void DecodeWorker::beginAccurateSeek(std::chrono::milliseconds position,
         .hasVideo = hasVideo,
         .hasAudio = hasAudio,
         .preferAudioCompletion = preferAudioCompletion && hasAudio,
-        .allowVideoTailFallback = preferAudioCompletion && hasVideo,
+        .allowVideoTailFallback = hasVideo && (preferAudioCompletion || atDuration),
         .maxDiscardedVideoFrames = m_config.accurateSeekMaxDiscardedVideoFrames,
         .maxDiscardedAudioFrames = m_config.accurateSeekMaxDiscardedAudioFrames,
     });

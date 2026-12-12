@@ -1,5 +1,6 @@
 #include "media_sdk/Player.h"
 #include "media_sdk/DecodeFrameSink.h"
+#include "VideoBurstMov.h"
 
 #include <algorithm>
 #include <cassert>
@@ -398,9 +399,14 @@ public:
 
     bool waitForVideoFrame(std::chrono::milliseconds timeout = 3s)
     {
+        return waitForVideoFrames(1, timeout);
+    }
+
+    bool waitForVideoFrames(int count, std::chrono::milliseconds timeout = 3s)
+    {
         std::unique_lock lock(m_mutex);
         return m_cv.wait_for(lock, timeout, [&]() {
-            return m_videoFrames > 0;
+            return m_videoFrames >= count;
         });
     }
 
@@ -454,6 +460,12 @@ public:
     {
         std::scoped_lock lock(m_mutex);
         return m_lastAudioPts;
+    }
+
+    std::chrono::microseconds lastVideoPts() const
+    {
+        std::scoped_lock lock(m_mutex);
+        return m_lastVideoPts;
     }
 
 private:
@@ -692,6 +704,96 @@ void testPausedSeekDoesNotPrerollVideoBeforeTarget()
 
     player.stop();
     std::filesystem::remove(samplePath);
+}
+
+void checkPausedSeekPastLastPts(std::chrono::milliseconds target, int expectedFrames)
+{
+    // Two bursts of 16 frames at 25 fps. The last frame spans [1240, 1280) ms.
+    const auto samplePath = media_sdk::test::writeVideoBurstMov(16, 25, 16);
+    RecordingSink sink;
+    RecordingFrameSink frames;
+    media_sdk::Player player({}, sink, frames);
+    assert(player.open(samplePath).ok());
+    assert(sink.waitFor([](const auto& event) {
+        const auto* info = std::get_if<media_sdk::MediaInfoEvent>(&event.payload);
+        return info && info->info.duration == 1280ms;
+    }));
+
+    assert(player.seek(target, media_sdk::SeekPlaybackMode::PreservePlaybackState, 42).ok());
+    assert(sink.waitFor([target](const auto& event) {
+        const auto* seek = std::get_if<media_sdk::SeekCompletedEvent>(&event.payload);
+        return seek && seek->requestId == 42 && seek->requestedPosition == target
+            && seek->position == target && !seek->exact && !seek->firstVideoPts;
+    }));
+    // Completion precedes frame delivery. Wait for the worker to finish the command.
+    player.stop();
+    assert(sink.waitFor([](const auto& event) {
+        return hasState(event, media_sdk::PlayerState::Stopped);
+    }));
+    std::filesystem::remove(samplePath);
+    assert(frames.videoFrames() == expectedFrames);
+    if (expectedFrames > 0)
+        assert(frames.lastVideoPts() == 1240ms);
+    assert(std::ranges::none_of(sink.snapshot(), [](const auto& event) {
+        return hasEof(event) || hasError(event) || hasState(event, media_sdk::PlayerState::Playing);
+    }));
+}
+
+void testPausedSeekPreviewsLastFrameOnlyAtDuration()
+{
+    checkPausedSeekPastLastPts(1279ms, 0);
+    checkPausedSeekPastLastPts(1280ms, 1);
+    checkPausedSeekPastLastPts(1281ms, 0);
+}
+
+void testPauseDuringSeekToDurationPreviewsLastFrameDespiteAudioPadding(bool pauseDuringAudio)
+{
+    const auto samplePath = media_sdk::test::writeVideoBurstMov(16, 25, 16, true);
+    RecordingSink sink;
+    RecordingFrameSink frames;
+    media_sdk::Player player({}, sink, frames);
+    assert(player.open(samplePath).ok());
+    assert(sink.waitFor([](const auto& event) {
+        const auto* info = std::get_if<media_sdk::MediaInfoEvent>(&event.payload);
+        return info && info->info.duration == 1280ms;
+    }));
+
+    frames.blockVideoFrames();
+    player.play();
+    assert(frames.waitForBlockedVideoFrame());
+    assert(player.seek(1280ms, media_sdk::SeekPlaybackMode::ResumePlayback, 42).ok());
+    if (pauseDuringAudio) {
+        frames.blockAudioFrames();
+        frames.releaseVideoFrames();
+        assert(frames.waitForBlockedAudioFrame());
+        player.pause();
+        frames.releaseAudioFrames();
+    } else {
+        player.pause();
+        frames.releaseVideoFrames();
+    }
+
+    assert(sink.waitFor([](const auto& event) {
+        const auto* seek = std::get_if<media_sdk::SeekCompletedEvent>(&event.payload);
+        return seek && seek->requestId == 42 && seek->firstAudioPts == 1280ms;
+    }));
+    // The first push predates the seek. Its replacement must arrive without resuming.
+    const bool receivedPreview = frames.waitForVideoFrames(2);
+    player.stop();
+    assert(sink.waitFor([](const auto& event) {
+        return hasState(event, media_sdk::PlayerState::Stopped);
+    }));
+    std::filesystem::remove(samplePath);
+    assert(receivedPreview && frames.videoFrames() == 2);
+    assert(frames.lastVideoPts() == 1240ms);
+    const auto events = sink.snapshot();
+    assert(std::ranges::count_if(events, [](const auto& event) {
+        return std::holds_alternative<media_sdk::SeekCompletedEvent>(event.payload);
+    }) == 1);
+    assert(std::ranges::none_of(events, [](const auto& event) {
+        return hasEof(event) || hasError(event)
+            || (event.metadata.generation == 1 && hasState(event, media_sdk::PlayerState::Playing));
+    }));
 }
 
 void testSeekDoesNotPushAudioBeforeTarget()
@@ -971,6 +1073,9 @@ int main()
     testPausedSeekPrerollsFrameWithoutResumingPlayback();
     testSeekCompletionEmitsWhenTargetFrameReachesDeliveryBoundary();
     testPausedSeekDoesNotPrerollVideoBeforeTarget();
+    testPausedSeekPreviewsLastFrameOnlyAtDuration();
+    testPauseDuringSeekToDurationPreviewsLastFrameDespiteAudioPadding(false);
+    testPauseDuringSeekToDurationPreviewsLastFrameDespiteAudioPadding(true);
     testSeekDoesNotPushAudioBeforeTarget();
     testSeekEmitsAudioPositionWhenTargetFrameReachesDeliveryBoundary();
     testPausedVideoSeekPrerollSkipsAudioBackpressure();

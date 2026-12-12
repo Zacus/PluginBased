@@ -288,7 +288,9 @@ void SdkPlaybackAdapter::seek(qint64 positionMs, int generation, bool resumeAfte
         m_pendingSeek = PendingSeek { position, generation };
     }
 
-    const auto mode = resumeAfterSeek
+    // The SDK may already have drained while its EOF is still queued in Qt.
+    // A seek supersedes that EOF, so carry the current play intent with it.
+    const auto mode = (resumeAfterSeek || !m_paused)
         ? media_sdk::SeekPlaybackMode::ResumePlayback
         : media_sdk::SeekPlaybackMode::PreservePlaybackState;
     const auto result = m_session->seek(position, mode);

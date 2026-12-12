@@ -1466,6 +1466,25 @@ void videoOnlyPlaybackUsesMonotonicClockWhenAudioClockIsDisabled()
     assert(waitUntil([&presenter]() { return presenter.presentCount == 1; }, 100ms));
 }
 
+void pausedVideoOnlySeekAnchorsClockAtPreview()
+{
+    MockAudioOutput audio;
+    MockPresenter presenter;
+    media_sdk::runtime::RuntimePlayerConfig config;
+    config.audioClockEnabled = false;
+    auto player = makePlayer(audio, presenter, config);
+    assert(player.open().ok());
+    player.pause();
+    player.seek(510ms);
+    discardFramePushResult(player.enqueueVideo(runtimeVideo(1, 2, 520ms)));
+    assert(waitUntil([&player] { return player.diagnostics().videoPresented == 1; }));
+    const auto clock = player.clock();
+    assert(clock.valid && clock.paused && clock.generation == 2);
+    assert(clock.position == 520ms);
+    player.resume();
+    assert(waitUntil([&player] { return player.clock().position > 520ms; }));
+}
+
 void runtimeClockTickerEmitsEffectivePlaybackClock()
 {
     MockAudioOutput audio;
@@ -1591,6 +1610,31 @@ void skippedPresentConsumesFrameWithoutBackpressuringNextFrame()
     // The runtime records the result only after present() returns.
     assert(waitUntil([&player]() { return player.diagnostics().videoPresented == 2; }));
     assert(player.diagnostics().nativeFallbacks == 0);
+}
+
+void pauseWhileWaitingForPresenterKeepsSecondFrameQueued()
+{
+    MockAudioOutput audio;
+    audio.setClock(500ms, 1);
+    MockPresenter presenter;
+    presenter.maxPendingFrames = 1;
+    media_sdk::runtime::RuntimePlayerConfig config;
+    config.videoQueueCapacity = 1;
+    auto player = makePlayer(audio, presenter, config);
+    assert(player.open().ok());
+    player.seek(500ms);
+    discardFramePushResult(player.enqueueVideo(runtimeVideo(1, 2, 500ms)));
+    assert(waitUntil([&player] { return player.diagnostics().videoPresented == 1; }));
+    const auto firstId = presenter.lastId();
+    discardFramePushResult(player.enqueueVideo(runtimeVideo(1, 2, 501ms)));
+    // A one-frame queue cannot accept the third frame until the worker takes the second.
+    discardFramePushResult(player.enqueueVideo(runtimeVideo(1, 2, 502ms)));
+    player.pause();
+    presenter.complete(firstId, media_sdk::runtime::PresentStatus::Presented);
+    assert(!waitUntil([&presenter] { return presenter.presentCount > 1; }, 30ms));
+    player.resume();
+    assert(waitUntil([&presenter] { return presenter.presentCount == 2; }));
+    assert(presenter.timing().pts == 501ms);
 }
 
 void earlyPresenterCompletionBeforeTrackDoesNotDeadlockBackpressure()
@@ -1845,6 +1889,35 @@ void pausedPlaybackCancelsLateVideoPushWithoutDecodeError()
     assert(result.status == media_sdk::runtime::RuntimeFramePushStatus::Cancelled);
     std::this_thread::sleep_for(10ms);
     assert(presenter.presentCount == 0);
+}
+
+void pauseDuringPlayingSeekStillPresentsOnePreview(bool alreadyQueued)
+{
+    MockAudioOutput audio;
+    audio.setClock(100ms, 1);
+    MockPresenter presenter;
+    auto player = makePlayer(audio, presenter);
+    assert(player.open().ok());
+    player.seek(500ms);
+    audio.setClock(500ms, 2);
+
+    if (alreadyQueued) {
+        assert(player.enqueueVideo(runtimeVideo(1, 2, 900ms)).status
+               == media_sdk::runtime::RuntimeFramePushStatus::Accepted);
+        assert(waitUntil([&player] { return player.diagnostics().videoWaited > 0; }));
+    }
+    player.pause();
+    if (!alreadyQueued) {
+        assert(player.enqueueVideo(runtimeVideo(1, 2, 460ms)).status
+               == media_sdk::runtime::RuntimeFramePushStatus::Accepted);
+    }
+    assert(player.enqueueVideo(runtimeVideo(1, 2, 940ms)).status
+           == media_sdk::runtime::RuntimeFramePushStatus::Cancelled);
+    assert(waitUntil([&player] { return player.diagnostics().videoPresented == 1; }));
+    assert(presenter.timing().pts == (alreadyQueued ? 900ms : 460ms));
+    assert(player.clock().paused && audio.resumeCount == 1);
+    assert(player.enqueueVideo(runtimeVideo(1, 2, 980ms)).status
+           == media_sdk::runtime::RuntimeFramePushStatus::Cancelled);
 }
 
 void stopAbortsQueuesPausesAudioClearsPresenterAndReturnsIdle()
@@ -2301,10 +2374,12 @@ int main()
     videoFramesAreScheduledAgainstAudioClock();
     videoWaitDecisionDelaysAndEventuallyPresentsSameFrame();
     videoOnlyPlaybackUsesMonotonicClockWhenAudioClockIsDisabled();
+    pausedVideoOnlySeekAnchorsClockAtPreview();
     runtimeClockTickerEmitsEffectivePlaybackClock();
     runtimeClockTickerPublishesVideoOnlyClockWithoutReusingAudioClock();
     runtimeClockTickerAllowsStopFromClockCallback();
     presenterBackpressureWaitsForCompletionBeforeSubmittingNextFrame();
+    pauseWhileWaitingForPresenterKeepsSecondFrameQueued();
     skippedPresentConsumesFrameWithoutBackpressuringNextFrame();
     earlyPresenterCompletionBeforeTrackDoesNotDeadlockBackpressure();
     earlyPresenterFailureBeforeTrackStillRequestsFallback();
@@ -2316,6 +2391,8 @@ int main()
     seekInvalidatesOldGenerationFramesAndCompletions();
     seekReportsAudioFlushFailure();
     pausedSeekPresentsOnePrerollFrameWithoutResumingAudio();
+    pauseDuringPlayingSeekStillPresentsOnePreview(false);
+    pauseDuringPlayingSeekStillPresentsOnePreview(true);
     pausedPlaybackCancelsLateVideoPushWithoutDecodeError();
     stopAbortsQueuesPausesAudioClearsPresenterAndReturnsIdle();
     stopUnblocksPausedAudioWriteBeforeJoiningWorkers();

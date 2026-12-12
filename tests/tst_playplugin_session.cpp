@@ -235,6 +235,50 @@ private slots:
         QCOMPARE(h.engine->playbackState(), PlayerEngine::Playing);
     }
 
+    void forwardAtEndSupersedesQueuedEof()
+    {
+        SessionHarness h;
+        QVERIFY(h.start());
+        h.calls.emitPosition(59000ms);
+        QCoreApplication::processEvents();
+        QSignalSpy ended(h.engine, &PlayerEngine::endOfMedia);
+        h.calls.emitEof();
+        h.engine->seekBy(3000);
+        QCOMPARE(h.calls.lastSeek, 60000ms);
+        QCOMPARE(h.calls.lastSeekMode, media_sdk::SeekPlaybackMode::ResumePlayback);
+        QCoreApplication::processEvents();
+        QCOMPARE(ended.size(), 0);
+        h.calls.emitSeekCompleted(60000ms, 59960ms);
+        h.calls.emitPosition(60010ms);
+        h.calls.emitEof();
+        QCoreApplication::processEvents();
+        QCOMPARE(ended.size(), 1);
+        QCOMPARE(h.engine->position(), h.engine->duration());
+        QCOMPARE(h.engine->playbackState(), PlayerEngine::Paused);
+        QVERIFY(!h.engine->canSeekForward());
+        QVERIFY(h.session.deactivateSurface(&h.a));
+        QVERIFY(h.session.activateSurface(&h.b));
+        QCOMPARE(h.calls.play, 1);
+    }
+
+    void leaveDuringForwardToEnd()
+    {
+        SessionHarness h;
+        QVERIFY(h.start());
+        h.calls.emitPosition(58750ms);
+        QCoreApplication::processEvents();
+        h.engine->seekBy(3000);
+        QVERIFY(!h.engine->canSeekForward());
+        QVERIFY(h.session.deactivateSurface(&h.a));
+        h.calls.emitSeekCompleted(60000ms, 59960ms);
+        QCoreApplication::processEvents();
+        QVERIFY(h.session.activateSurface(&h.b));
+        QCOMPARE(h.calls.play, 1);
+        QCOMPARE(h.engine->playbackState(), PlayerEngine::Paused);
+        h.engine->seek(5000);
+        QCOMPARE(h.calls.lastSeekMode, media_sdk::SeekPlaybackMode::PreservePlaybackState);
+    }
+
     void reentrantDeactivationDuringReplay()
     {
         SessionHarness h;

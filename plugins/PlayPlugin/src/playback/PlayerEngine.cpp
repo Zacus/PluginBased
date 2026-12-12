@@ -88,7 +88,9 @@ bool PlayerEngine::hasOpenSession() const
 
 bool PlayerEngine::canResumeAfterNavigation() const
 {
-    return !m_closing && m_state == Paused && hasOpenSession() && !m_completion.isMediaFinished();
+    // 导航可能在跳到片尾和收到最终 EOF 之间暂停播放。
+    return !m_closing && m_state == Paused && hasOpenSession()
+        && !m_completion.isMediaFinished() && (m_duration <= 0 || m_position < m_duration);
 }
 
 void PlayerEngine::beginClose()
@@ -366,6 +368,9 @@ void PlayerEngine::onDecoderPosition(qint64 posMs)
 {
     if (!m_seekState.acceptsPositionUpdate())
         return;
+    // 音频最后一个缓冲区的时钟可能略超出容器时长。
+    if (m_duration > 0)
+        posMs = std::clamp(posMs, qint64 { 0 }, m_duration);
     const auto operation = m_operation;
     m_position = posMs;
     refreshCanSeekForward();

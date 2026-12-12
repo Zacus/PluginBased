@@ -39,9 +39,11 @@ void MasterClock::reset(Generation generation, double playbackRate)
 
 void MasterClock::pause()
 {
-    if (!m_videoAnchorValid || m_paused)
+    if (m_paused)
         return;
-    m_videoAnchorPts = currentVideoPosition(now());
+    // A seek can pause before the first frame establishes the new video clock.
+    if (m_videoAnchorValid)
+        m_videoAnchorPts = currentVideoPosition(now());
     m_videoAnchorTime = {};
     m_videoClockCorrection = std::chrono::microseconds { 0 };
     m_paused = true;
@@ -49,9 +51,10 @@ void MasterClock::pause()
 
 void MasterClock::resume()
 {
-    if (!m_videoAnchorValid || !m_paused)
+    if (!m_paused)
         return;
-    m_videoAnchorTime = now();
+    if (m_videoAnchorValid)
+        m_videoAnchorTime = now();
     m_paused = false;
 }
 
