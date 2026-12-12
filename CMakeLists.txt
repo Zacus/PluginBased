@@ -151,13 +151,10 @@ if(NOT IS_DIRECTORY "${PLUGINBASED_THEME_SOURCE_DIR}")
 endif()
 
 file(MAKE_DIRECTORY "${PLUGINBASED_THEME_OUTPUT_DIR}")
-add_custom_target(PluginBased_copy_themes ALL
-    COMMAND ${CMAKE_COMMAND} -E make_directory "${PLUGINBASED_THEME_OUTPUT_DIR}"
-    COMMAND ${CMAKE_COMMAND} -E copy_directory
-            "${PLUGINBASED_THEME_SOURCE_DIR}"
-            "${PLUGINBASED_THEME_OUTPUT_DIR}"
-    COMMENT "Copying PluginBased runtime theme JSON files"
-)
+# QtQuickComponents already copies the same JSON files into this directory.
+# Keep the host target without letting two parallel commands overwrite them.
+add_custom_target(PluginBased_copy_themes ALL)
+add_dependencies(PluginBased_copy_themes QtQuickComponents_copy_themes)
 install(DIRECTORY "${PLUGINBASED_THEME_OUTPUT_DIR}/"
     DESTINATION "themes"
     FILES_MATCHING PATTERN "*.json"
@@ -357,6 +354,31 @@ if(BUILD_TESTING)
         WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
     )
     set(PLAYPLUGIN_TEST_PLUGIN_ROOT "${CMAKE_SOURCE_DIR}/plugins")
+    add_executable(PlayPluginPresenterTest
+        tests/tst_playplugin_presenter.cpp
+        tests/fakes/playplugin/video/FFmpegSurface.h
+        "${PLAYPLUGIN_TEST_PLUGIN_ROOT}/PlayPlugin/src/playback/QtRhiVideoPresenter.cpp"
+        "${PLAYPLUGIN_TEST_PLUGIN_ROOT}/PlayPlugin/src/playback/SdkVideoFrameBridge.cpp"
+    )
+    target_include_directories(PlayPluginPresenterTest PRIVATE
+        "${CMAKE_SOURCE_DIR}/tests/fakes/playplugin"
+        "${PLAYPLUGIN_TEST_PLUGIN_ROOT}/PlayPlugin/src"
+        "${CMAKE_SOURCE_DIR}/sdk/media_core/src"
+    )
+    target_link_libraries(PlayPluginPresenterTest PRIVATE
+        Qt6::Core
+        Qt6::Test
+        media_sdk::playback_runtime
+        media_sdk::core
+        FFmpeg::all
+    )
+    if(APPLE)
+        target_link_libraries(PlayPluginPresenterTest PRIVATE "-framework CoreVideo")
+    endif()
+    pluginbased_enable_test_assertions(PlayPluginPresenterTest)
+    add_test(NAME playplugin_presenter COMMAND PlayPluginPresenterTest)
+    set_tests_properties(playplugin_presenter PROPERTIES TIMEOUT 30)
+
     add_executable(PlayPluginPlaybackCompletionTest
         tests/tst_playplugin_playback_completion.cpp
         "${PLAYPLUGIN_TEST_PLUGIN_ROOT}/PlayPlugin/src/playback/PlaybackCompletionTracker.cpp"
@@ -444,6 +466,79 @@ if(BUILD_TESTING)
         COMMAND $<TARGET_FILE:PlayPluginVideoFrameBridgeTest>
         WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
     )
+    set(PLAYPLUGIN_TEST_SRC "${PLAYPLUGIN_TEST_PLUGIN_ROOT}/PlayPlugin/src")
+    function(add_playplugin_playback_test target test_name source)
+        add_executable(${target}
+            ${source}
+            tests/fakes/playplugin/video/FFmpegSurface.h
+            "${PLAYPLUGIN_TEST_SRC}/model/MediaInfo.h"
+            "${PLAYPLUGIN_TEST_SRC}/playback/PlayerEngine.cpp"
+            "${PLAYPLUGIN_TEST_SRC}/playback/PlaybackPipeline.cpp"
+            "${PLAYPLUGIN_TEST_SRC}/playback/PlaybackSeek.cpp"
+            "${PLAYPLUGIN_TEST_SRC}/playback/PlaybackCompletionTracker.cpp"
+            "${PLAYPLUGIN_TEST_SRC}/playback/SdkPlaybackAdapter.cpp"
+            "${PLAYPLUGIN_TEST_SRC}/playback/QtRhiVideoPresenter.cpp"
+            "${PLAYPLUGIN_TEST_SRC}/playback/SdkVideoFrameBridge.cpp"
+        )
+        target_include_directories(${target} PRIVATE
+            "${CMAKE_SOURCE_DIR}/tests/fakes/playplugin"
+            "${PLAYPLUGIN_TEST_SRC}"
+            "${CMAKE_SOURCE_DIR}/sdk/media_core/src"
+        )
+        target_link_libraries(${target} PRIVATE
+            Qt6::Core Qt6::Test Qt6::Qml PluginBasedPlugin PluginBasedLogger
+            media_sdk::playback_session media_sdk::audio_ffmpeg FFmpeg::all
+        )
+        if(APPLE)
+            target_link_libraries(${target} PRIVATE
+                media_sdk::platform_audio_macos "-framework CoreVideo")
+        endif()
+        pluginbased_enable_test_assertions(${target})
+        add_test(NAME ${test_name} COMMAND ${target})
+        set_tests_properties(${test_name} PROPERTIES TIMEOUT 30)
+    endfunction()
+    add_playplugin_playback_test(PlayPluginPlaybackTest playplugin_playback tests/tst_playplugin_playback.cpp)
+
+    add_playplugin_playback_test(PlayPluginSessionTest playplugin_session tests/tst_playplugin_session.cpp)
+    target_sources(PlayPluginSessionTest PRIVATE
+        "${PLAYPLUGIN_TEST_SRC}/../PlayPlugin.cpp"
+        "${PLAYPLUGIN_TEST_SRC}/playback/PlaybackContext.cpp"
+        "${PLAYPLUGIN_TEST_SRC}/playback/PlayPluginSession.cpp"
+        "${PLAYPLUGIN_TEST_SRC}/model/PlaylistModel.cpp"
+    )
+
+    add_executable(PluginPageLifecycleTest tests/tst_plugin_page_lifecycle.cpp)
+    target_compile_definitions(PluginPageLifecycleTest PRIVATE
+        TEST_QML_DIR="${CMAKE_SOURCE_DIR}/tests/qml"
+    )
+    target_link_libraries(PluginPageLifecycleTest PRIVATE
+        Qt6::Gui Qt6::Qml Qt6::Quick Qt6::QuickControls2 Qt6::Test
+    )
+    pluginbased_enable_test_assertions(PluginPageLifecycleTest)
+    add_test(NAME plugin_page_lifecycle COMMAND PluginPageLifecycleTest)
+    set_tests_properties(plugin_page_lifecycle PROPERTIES
+        ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 45
+    )
+
+    if(TARGET PlayPlugin)
+        add_executable(PlayPluginNavigationTest tests/tst_playplugin_navigation.cpp)
+        target_compile_definitions(PlayPluginNavigationTest PRIVATE
+            PLAYPLUGIN_LIBRARY="$<TARGET_FILE:PlayPlugin>"
+            TEST_BUILD_DIR="${CMAKE_BINARY_DIR}"
+            TEST_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+        )
+        target_link_libraries(PlayPluginNavigationTest PRIVATE
+            Qt6::Core Qt6::Gui Qt6::Qml Qt6::Quick Qt6::QuickControls2 Qt6::Test
+            PluginBasedPlugin PluginBasedLogger QtQuickComponents
+        )
+        add_dependencies(PlayPluginNavigationTest PlayPlugin PluginBased_copy_themes)
+        pluginbased_enable_test_assertions(PlayPluginNavigationTest)
+        add_test(NAME playplugin_navigation COMMAND PlayPluginNavigationTest)
+        set_tests_properties(playplugin_navigation PROPERTIES
+            ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 45
+        )
+    endif()
+
     add_test(NAME app_theme_service_checks
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tests/app_theme_service_checks.py"
         WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"

@@ -12,41 +12,96 @@ import QuickUI.Components 1.0
 Item {
     id: root
 
-    property bool playlistOpen: false
+    required property bool hostActive
+    required property PlayPluginSession session
+    readonly property PlayerEngine engine: session ? session.engine : null
+    readonly property PlaylistModel playlistModel: session ? session.playlist : null
+    readonly property QtObject outputWindow: videoSurface.Window.window
+    property bool complete: false
+    property PlayPluginSession boundSession: null
+    property QtObject boundWindow: null
+    readonly property bool interactive: complete && hostActive && session !== null
+                                        && engine !== null && playlistModel !== null
+                                        && outputWindow !== null && boundWindow === outputWindow
+                                        && boundSession === session && session.activeSurface === videoSurface
     signal playlistToggleRequested()
 
-    PlayerEngine {
-        id: engine
-        onErrorOccurred: (msg) => {
+    function syncSurface() {
+        if (boundSession) {
+            if (complete && hostActive && boundSession === session && outputWindow
+                    && boundWindow === outputWindow)
+                return
+            const previous = boundSession
+            boundSession = null
+            boundWindow = null
+            previous.deactivateSurface(videoSurface)
+        }
+        if (boundSession || !complete || !hostActive || !session || !outputWindow)
+            return
+
+        const candidate = session
+        const window = outputWindow
+        // A synchronous navigation during activation must be able to detach
+        // immediately. Keep input disabled until the window is committed.
+        boundSession = candidate
+        if (!candidate.activateSurface(videoSurface)) {
+            if (boundSession === candidate && !boundWindow)
+                boundSession = null
+            return
+        }
+        if (boundSession === candidate && complete && hostActive
+                && candidate === session && window === outputWindow)
+            boundWindow = window
+    }
+
+    onHostActiveChanged: syncSurface()
+    onSessionChanged: syncSurface()
+    onOutputWindowChanged: syncSurface()
+    Component.onCompleted: {
+        complete = true
+        syncSurface()
+    }
+    Component.onDestruction: {
+        complete = false
+        syncSurface()
+    }
+    onInteractiveChanged: {
+        if (!interactive) {
+            fileDlg.issuingSession = null
+            if (fileDlg.visible)
+                fileDlg.close()
+        }
+    }
+
+    Connections {
+        target: root.engine
+        function onErrorOccurred(msg) {
             errorBar.show(msg)
             Log.error("[PlayPlugin] PlayerEngine: " + msg)
         }
-        onPlaybackStateChanged: (state) => {
+        function onPlaybackStateChanged(state) {
             Log.info("[PlayPlugin] State → " + state)
-            
         }
     }
 
-    // 在 videoSurface 创建完成后，把它传给 engine 建立 frameReady 连接
-    Component.onCompleted: engine.setSurface(videoSurface)
-
-    PlaylistModel {
-        id: playlist
-        onCurrentMediaRequested: (url) => engine.open(url)
-    }
-
-    property alias playlistModel: playlist
-
     FileDialog {
         id: fileDlg
+        objectName: "fileDialog"
+        property PlayPluginSession issuingSession: null
         title: qsTr("Open Media File")
         nameFilters: [qsTr("Video files (*.mp4 *.mkv *.avi *.mov *.flv *.webm)"),
                       qsTr("Audio files (*.mp3 *.flac *.aac *.ogg *.wav)"),
                       qsTr("All files (*)")]
         onAccepted: {
-            playlist.append(selectedFile)
-            playlist.currentIndex = playlist.count - 1
+            const owner = issuingSession
+            issuingSession = null
+            if (!root.interactive || !owner || owner !== root.session)
+                return
+            owner.playlist.append(selectedFile)
+            if (root.interactive && owner === root.session)
+                owner.playlist.currentIndex = owner.playlist.count - 1
         }
+        onRejected: issuingSession = null
     }
 
     Rectangle {
@@ -57,6 +112,7 @@ Item {
     // ── 视频输出 ──────────────────────────────────────────────────────────
     FFmpegSurface {
         id: videoSurface
+        objectName: "videoSurface"
         anchors { top: parent.top; left: parent.left; right: parent.right; bottom: controlBar.top }
         aspectRatioMode: Qt.KeepAspectRatio
 
@@ -64,7 +120,7 @@ Item {
         Rectangle {
             anchors.fill: parent
             color: "#0b0c10"
-            visible: engine.playbackState === 0 && engine.currentMedia === null
+            visible: !root.engine || (root.engine.playbackState === 0 && !root.engine.currentMedia)
 
             Column {
                 anchors.centerIn: parent
@@ -87,16 +143,17 @@ Item {
         // 标题（暂停时显示）
         Text {
             anchors { top: parent.top; left: parent.left; margins: 24 }
-            text: engine.currentMedia ? engine.currentMedia.title : ""
+            text: root.engine && root.engine.currentMedia ? root.engine.currentMedia.title : ""
             color: ComponentTheme.textPrimary
             font.pixelSize: 15
             font.bold: true
-            opacity: engine.playbackState === 1 ? 0 : 1
+            opacity: root.engine && root.engine.playbackState === 1 ? 0 : 1
             Behavior on opacity { NumberAnimation { duration: ComponentTheme.durationNormal } }
         }
 
         MouseArea {
             anchors.fill: parent
+            enabled: root.interactive
             onDoubleClicked: Log.info("[PlayPlugin] Fullscreen toggle (TODO)")
         }
     }
@@ -119,26 +176,43 @@ Item {
     // ── 控制栏 ────────────────────────────────────────────────────────────
     ControlBar {
         id: controlBar
+        objectName: "controlBar"
         anchors { left: parent.left; right: parent.right; bottom: parent.bottom }
-        playbackState: engine.playbackState
-        position:      engine.position
-        duration:      engine.duration
-        volume:        engine.volume
-        muted:         engine.muted
-        playbackRate:  engine.playbackRate
-        playbackRateChangePending: engine.playbackRateChangePending
-        canSeekForward: engine.canSeekForward
-        playlistOpen:  root.playlistOpen
-        onPlayPauseRequested: engine.togglePlayPause()
-        onStopRequested:      engine.stop()
-        onSeekRequested:      (ms) => engine.seek(ms)
-        onForwardRequested:   engine.seekBy(3000)
-        onPlaybackRateRequested: (rate) => engine.playbackRate = rate
-        onVolumeRequested:    (v)  => engine.volume = v
-        onMuteRequested:      engine.muted = !engine.muted
-        onOpenRequested:      fileDlg.open()
-        onPreviousRequested:  playlist.previous()
-        onNextRequested:      playlist.next()
-        onPlaylistRequested:  root.playlistToggleRequested()
+        enabled: root.interactive
+        playbackState: root.engine ? root.engine.playbackState : 0
+        position: root.engine ? root.engine.position : 0
+        duration: root.engine ? root.engine.duration : 0
+        volume: root.engine ? root.engine.volume : 1
+        muted: root.engine ? root.engine.muted : false
+        playbackRate: root.engine ? root.engine.playbackRate : 1
+        playbackRateChangePending: root.engine ? root.engine.playbackRateChangePending : false
+        canChangeRate: root.interactive && root.engine !== null && root.engine.canChangeRate
+        canSeekForward: root.interactive && root.engine !== null && root.engine.canSeekForward
+        playlistOpen: root.session ? root.session.playlistOpen : false
+        onPlayPauseRequested: if (root.interactive) root.engine.togglePlayPause()
+        onStopRequested: if (root.interactive) root.engine.stop()
+        onSeekRequested: (ms) => {
+            if (root.interactive && !root.engine.playbackRateChangePending)
+                root.engine.seek(ms)
+        }
+        onForwardRequested: {
+            if (root.interactive && root.engine.canSeekForward && !root.engine.playbackRateChangePending)
+                root.engine.seekBy(3000)
+        }
+        onPlaybackRateRequested: (rate) => {
+            if (root.interactive && root.engine.canChangeRate)
+                root.engine.playbackRate = rate
+        }
+        onVolumeRequested: (v) => { if (root.interactive) root.engine.volume = v }
+        onMuteRequested: if (root.interactive) root.engine.muted = !root.engine.muted
+        onOpenRequested: {
+            if (root.interactive) {
+                fileDlg.issuingSession = root.session
+                fileDlg.open()
+            }
+        }
+        onPreviousRequested: if (root.interactive) root.playlistModel.previous()
+        onNextRequested: if (root.interactive) root.playlistModel.next()
+        onPlaylistRequested: if (root.interactive) root.playlistToggleRequested()
     }
 }

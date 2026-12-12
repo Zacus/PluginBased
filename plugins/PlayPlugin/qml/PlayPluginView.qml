@@ -8,10 +8,23 @@ import QuickUI.Components 1.0
 
 Item {
     id: root
+    objectName: "playPluginView"
 
     property string pageTitle: qsTr("Video Player")
-    property bool playlistOpen: false
+    property alias hostActive: playerView.hostActive
+    readonly property PlayPluginSession session: PlaybackContext.session
+    readonly property bool interactive: playerView.interactive
+    readonly property bool playlistOpen: session ? session.playlistOpen : false
     readonly property int drawerWidth: Math.min(340, Math.max(292, Math.round(width * 0.28)))
+
+    function setHostActive(active) {
+        hostActive = active
+    }
+
+    function setPlaylistOpen(open) {
+        if (interactive && session)
+            session.playlistOpen = open
+    }
 
     Rectangle {
         anchors.fill: parent
@@ -21,8 +34,9 @@ Item {
     PlayerView {
         id: playerView
         anchors.fill: parent
-        playlistOpen: root.playlistOpen
-        onPlaylistToggleRequested: root.playlistOpen = !root.playlistOpen
+        hostActive: false
+        session: root.session
+        onPlaylistToggleRequested: root.setPlaylistOpen(!root.playlistOpen)
     }
 
     Rectangle {
@@ -34,13 +48,14 @@ Item {
 
         MouseArea {
             anchors.fill: parent
-            enabled: root.playlistOpen
-            onClicked: root.playlistOpen = false
+            enabled: root.interactive && root.playlistOpen
+            onClicked: root.setPlaylistOpen(false)
         }
     }
 
     Item {
         id: playlistDrawer
+        objectName: "playlistDrawer"
         width: root.drawerWidth
         height: parent.height
         x: root.playlistOpen ? parent.width - width : parent.width + 8
@@ -58,9 +73,11 @@ Item {
         }
 
         PlaylistView {
+            objectName: "playlistView"
             anchors.fill: parent
             playlistModel: playerView.playlistModel
-            onCloseRequested: root.playlistOpen = false
+            interactive: root.interactive && root.playlistOpen
+            onCloseRequested: root.setPlaylistOpen(false)
         }
     }
 }

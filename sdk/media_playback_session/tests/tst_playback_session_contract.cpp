@@ -259,6 +259,7 @@ public:
     int pauseCount = 0;
     int stopCount = 0;
     int seekCount = 0;
+    bool paused = false;
     std::filesystem::path lastOpenedPath;
     std::chrono::milliseconds lastSeekPosition { 0 };
     media_sdk::SeekPlaybackMode lastSeekMode = media_sdk::SeekPlaybackMode::PreservePlaybackState;
@@ -342,6 +343,7 @@ public:
 
 private:
     TestContext& m_context;
+    bool m_stopped = false;
 };
 
 struct TestContext {
@@ -356,6 +358,11 @@ struct TestContext {
     bool blockRuntimeOpen = false;
     bool runtimeOpenEntered = false;
     bool releaseRuntimeOpen = false;
+    bool failResume = false;
+    bool failSeekFlush = false;
+    bool lateWorkerErrorDuringSeek = false;
+    bool blockResume = false;
+    bool resumeEntered = false;
     bool failNextSeek = false;
 };
 
@@ -370,12 +377,14 @@ media_sdk::Result<void> FakeCorePlayer::open(const std::filesystem::path& path)
 void FakeCorePlayer::play()
 {
     ++playCount;
+    paused = false;
     m_context.operations.push_back("core.play");
 }
 
 void FakeCorePlayer::pause()
 {
     ++pauseCount;
+    paused = true;
     m_context.operations.push_back("core.pause");
 }
 
@@ -450,8 +459,24 @@ void FakeRuntimePlayer::pause()
 void FakeRuntimePlayer::resume()
 {
     ++resumeCount;
-    paused = false;
     m_context.operations.push_back("runtime.resume");
+    if (m_context.failResume) {
+        triggerRuntimeError({
+            .code = media_sdk::MediaErrorCode::InternalStateError,
+            .message = "audio resume failed",
+        });
+        return;
+    }
+    std::unique_lock lock(m_context.mutex);
+    if (m_context.blockResume) {
+        m_context.resumeEntered = true;
+        m_context.cv.notify_all();
+        assert(m_context.cv.wait_for(lock, 2s, [this]() {
+            return !m_context.blockResume || m_stopped;
+        }));
+    }
+    if (!m_stopped)
+        paused = false;
 }
 
 void FakeRuntimePlayer::setAudioControls(media_sdk::runtime::RuntimeAudioControls controls)
@@ -465,6 +490,20 @@ void FakeRuntimePlayer::seek(std::chrono::microseconds position)
     lastSeekPosition = position;
     ++currentTimeline.generation;
     m_context.operations.push_back("runtime.seek");
+    if (m_context.lateWorkerErrorDuringSeek) {
+        std::async(std::launch::async, [this] {
+            triggerRuntimeError({
+                .code = media_sdk::MediaErrorCode::InternalStateError,
+                .message = "late worker error",
+            });
+        }).get();
+    }
+    if (m_context.failSeekFlush) {
+        triggerRuntimeError({
+            .code = media_sdk::MediaErrorCode::InternalStateError,
+            .message = "audio flush failed during seek",
+        });
+    }
 }
 
 media_sdk::Result<void> FakeRuntimePlayer::setPlaybackRate(
@@ -501,6 +540,11 @@ void FakeRuntimePlayer::stop()
 {
     ++stopCount;
     m_context.operations.push_back("runtime.stop");
+    {
+        std::lock_guard lock(m_context.mutex);
+        m_stopped = true;
+    }
+    m_context.cv.notify_all();
 }
 
 media_sdk::runtime::RuntimeDiagnostics FakeRuntimePlayer::diagnostics() const
@@ -648,6 +692,115 @@ void playCallsCorePlayAndRuntimeResume()
     assert((context.operations == std::vector<std::string> { "runtime.resume", "core.play" }));
 }
 
+void synchronousResumeErrorPreventsCorePlay(bool pendingSeek)
+{
+    TestContext context;
+    DummyAudioOutput audio;
+    DummyVideoPresenter presenter;
+    RecordingSessionEvents events;
+    auto session = makeSession(context, &audio, &presenter, &events);
+    assert(session->open("sample.mov").ok());
+    context.core->emitMediaInfo(coreTimeline(10, 3));
+    session->pause();
+    if (pendingSeek)
+        assert(session->seek(1500ms).ok());
+    events.events.clear();
+    context.failResume = true;
+
+    session->play();
+    assert(events.events.size() == 1);
+    assert(std::get<media_sdk::ErrorEvent>(events.events.front().payload).error.message
+           == "audio resume failed");
+    assert(context.core->playCount == 0);
+    assert(context.core->paused);
+    assert(context.runtime->paused);
+    if (pendingSeek) {
+        context.core->emitSeekCompleted(coreTimeline(10, 4), 1500ms);
+        assert(events.events.size() == 1);
+    }
+}
+
+void resumeFailureDuringMediaInfoCancelsFrameAcceptance()
+{
+    TestContext context;
+    DummyAudioOutput audio;
+    DummyVideoPresenter presenter;
+    RecordingSessionEvents events;
+    auto session = makeSession(context, &audio, &presenter, &events);
+    assert(session->open("sample.mov").ok());
+    session->play();
+    context.failResume = true;
+
+    context.core->emitMediaInfo(coreTimeline(10, 3));
+    assert(events.events.size() == 1);
+    assert(std::holds_alternative<media_sdk::ErrorEvent>(events.events.front().payload));
+    assert(context.runtime->paused);
+    assert(context.core->paused);
+    assert(context.core->pushVideo(makeVideoFrame(), { .sessionId = 10, .generation = 3 }).status
+           == media_sdk::DecodeFramePushStatus::StaleGeneration);
+}
+
+void pauseDuringRuntimeSynchronizationWins(bool duringSeek)
+{
+    TestContext context;
+    DummyAudioOutput audio;
+    DummyVideoPresenter presenter;
+    auto session = makeSession(context, &audio, &presenter);
+    assert(session->open("sample.mov").ok());
+    session->play();
+    if (duringSeek) {
+        context.core->emitMediaInfo(coreTimeline(10, 3));
+        assert(session->seek(1500ms).ok());
+    }
+    context.blockResume = true;
+    auto worker = std::async(std::launch::async, [&context, duringSeek]() {
+        if (duringSeek)
+            context.core->emitSeekCompleted(coreTimeline(10, 4), 1500ms);
+        else
+            context.core->emitMediaInfo(coreTimeline(10, 3));
+    });
+    {
+        std::unique_lock lock(context.mutex);
+        assert(context.cv.wait_for(lock, 1s, [&context]() { return context.resumeEntered; }));
+    }
+    session->pause();
+    {
+        std::lock_guard lock(context.mutex);
+        context.blockResume = false;
+    }
+    context.cv.notify_all();
+    assert(worker.wait_for(1s) == std::future_status::ready);
+    worker.get();
+    assert(context.core->paused);
+    assert(context.runtime->paused);
+}
+
+void stopWakesInFlightRuntimeSynchronization()
+{
+    TestContext context;
+    DummyAudioOutput audio;
+    DummyVideoPresenter presenter;
+    RecordingSessionEvents events;
+    auto session = makeSession(context, &audio, &presenter, &events);
+    assert(session->open("sample.mov").ok());
+    session->play();
+    context.blockResume = true;
+    auto worker = std::async(std::launch::async, [&context]() {
+        context.core->emitMediaInfo(coreTimeline(10, 3));
+    });
+    {
+        std::unique_lock lock(context.mutex);
+        assert(context.cv.wait_for(lock, 1s, [&context]() { return context.resumeEntered; }));
+    }
+    session->stop();
+    assert(worker.wait_for(1s) == std::future_status::ready);
+    worker.get();
+    assert(context.core->stopCount == 1);
+    assert(context.runtime->stopCount == 1);
+    assert(session->timeline().sessionId == 0);
+    assert(events.events.empty());
+}
+
 void pauseCallsCorePauseAndRuntimePause()
 {
     TestContext context;
@@ -694,6 +847,48 @@ void seekCallsRuntimeSeekBeforeCoreSeek()
     }));
     assert(events.events.size() == 2);
     assert(std::holds_alternative<media_sdk::SeekCompletedEvent>(events.events.back().payload));
+}
+
+void synchronousFlushFailureRejectsSeekWithoutResuming()
+{
+    TestContext context;
+    DummyAudioOutput audio;
+    DummyVideoPresenter presenter;
+    RecordingSessionEvents events;
+    auto session = makeSession(context, &audio, &presenter, &events);
+    assert(session->open("sample.mov").ok());
+    context.core->emitMediaInfo(coreTimeline(10, 3));
+    session->play();
+    const int resumes = context.runtime->resumeCount;
+    events.events.clear();
+    context.failSeekFlush = true;
+    const auto result = session->seek(750ms);
+    assert(!result.ok());
+    assert(result.error().message == "audio flush failed during seek");
+    assert(context.core->seekCount == 0);
+    assert(context.runtime->resumeCount == resumes);
+    assert(context.runtime->stopCount == 1 && context.core->stopCount == 1);
+    assert(session->timeline().sessionId == 0);
+    assert(events.events.empty());
+}
+
+void lateWorkerErrorCannotBecomeSynchronousSeekFailure()
+{
+    TestContext context;
+    DummyAudioOutput audio;
+    DummyVideoPresenter presenter;
+    RecordingSessionEvents events;
+    auto session = makeSession(context, &audio, &presenter, &events);
+    assert(session->open("sample.mov").ok());
+    context.core->emitMediaInfo(coreTimeline(10, 3));
+    events.events.clear();
+    context.lateWorkerErrorDuringSeek = true;
+    assert(session->seek(750ms).ok());
+    assert(events.events.empty());
+    assert(context.core->seekCount == 1);
+    context.core->emitSeekCompleted(coreTimeline(10, 4), 750ms);
+    assert(events.events.size() == 1);
+    assert(std::holds_alternative<media_sdk::SeekCompletedEvent>(events.events.front().payload));
 }
 
 void playbackRateCanBeConfiguredBeforeRuntimeOpen()
@@ -1437,8 +1632,16 @@ int main()
     missingVideoPresenterReturnsOpenFailure();
     openCreatesCoreAndWaitsForMediaInfoBeforeFrameAcceptance();
     playCallsCorePlayAndRuntimeResume();
+    stopWakesInFlightRuntimeSynchronization();
+    resumeFailureDuringMediaInfoCancelsFrameAcceptance();
+    synchronousResumeErrorPreventsCorePlay(false);
+    synchronousResumeErrorPreventsCorePlay(true);
+    pauseDuringRuntimeSynchronizationWins(false);
+    pauseDuringRuntimeSynchronizationWins(true);
     pauseCallsCorePauseAndRuntimePause();
     seekCallsRuntimeSeekBeforeCoreSeek();
+    lateWorkerErrorCannotBecomeSynchronousSeekFailure();
+    synchronousFlushFailureRejectsSeekWithoutResuming();
     playbackRateCanBeConfiguredBeforeRuntimeOpen();
     playbackRateChangeRebuildsTimelineAndEmitsDedicatedEvent();
     playbackRateChangeWhilePausedPreservesPauseState();

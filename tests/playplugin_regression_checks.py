@@ -127,13 +127,12 @@ def main() -> None:
     for method, commits, notifications in (
         ("finishMedia", ("m_pipeline->setPaused(true);", "setState(Paused);"),
          (can_notify, "emit endOfMedia();")),
-        ("stop", ("stopAllComponents();", "m_pipeline->clearSurface();", "setState(Stopped);",
-                  "delete previousMediaInfo;"),
-         (can_notify, "emit positionChanged(m_position);", "emit durationChanged(m_duration);",
+        ("resetMedia", ("m_pipeline->stopComponents();", "m_pipeline->clearSurface();",
+                        "delete previousMediaInfo;"),
+         ("emit playbackStateChanged(Stopped);", can_notify,
+          "emit positionChanged(m_position);", "emit durationChanged(m_duration);",
           "emit currentMediaChanged(nullptr);")),
-        ("onDecoderError", ("stopAllComponents();", "setState(Stopped);"),
-         (can_notify, "setError(msg);", "emit positionChanged(m_position);", "emit durationChanged(m_duration);")),
-        ("onMediaInfoReady", ("m_pipeline->startRenderersForMedia(", "delete previousMediaInfo;"),
+        ("onMediaInfoReady", ("delete previousMediaInfo;",),
          (can_notify, "emit durationChanged(m_duration);", "emit currentMediaChanged(m_mediaInfo);")),
     ):
         body = player_engine_method_body(engine_cpp, method)
@@ -148,6 +147,16 @@ def main() -> None:
         for notification in notifications:
             require_before(body, commits[-1], notification,
                            f"{method} should complete commits before {notification}")
+
+    for method in ("open", "stop", "onDecoderError"):
+        require("resetMedia(" in player_engine_method_body(engine_cpp, method),
+                f"{method} must invalidate previous media")
+    require_before(player_engine_method_body(engine_cpp, "open"),
+                   "m_pipeline->openFile(url) && self && operation == m_operation", "setState(Playing);",
+                   "Playing requires an accepted, current open operation")
+    require_before(player_engine_method_body(engine_cpp, "onDecoderError"),
+                   "if (!self || operation != m_operation)", "setError(msg);",
+                   "a reentrant open must invalidate the old error")
 
     require("std::unique_ptr<SdkPlaybackAdapter>" in pipeline_h,
             "PlaybackPipeline should use SDK playback adapter")
@@ -196,6 +205,20 @@ def main() -> None:
     require("nativeRenderingFailed" in pipeline_cpp,
             "PlaybackPipeline should react to native rendering failures from the Qt surface")
 
+    player_view = read("plugins/PlayPlugin/qml/PlayerView.qml")
+    plugin_view = read("plugins/PlayPlugin/qml/PlayPluginView.qml")
+    page_source = "".join((plugin_view + player_view).split())
+    require("PlaybackContext.session" in plugin_view
+            and "PlayerEngine{" not in page_source and "PlaylistModel{" not in page_source
+            and "onCurrentMediaRequested" not in player_view,
+            "The player page should borrow the plugin's session and playlist")
+    require("setHostActive" in plugin_view and "session.activeSurface" in player_view
+            and "activateSurface(videoSurface)" in player_view
+            and "deactivateSurface(videoSurface)" in player_view,
+            "The player page should only accept input while bound to its own output")
+    require("onErrorOccurred" in player_view and "errorBar.show" in player_view
+            and "Log.error" in player_view,
+            "The borrowed engine should still report visible and logged errors")
     require("onMoved: root.seekRequested" not in control_bar_qml,
             "Seek bar should not flood SDK seek while dragging")
     require("onPressedChanged:" in control_bar_qml
@@ -204,12 +227,12 @@ def main() -> None:
     require("forwardRequested" in control_bar_qml
             and 'qsTr("Forward 3 seconds")' in control_bar_qml,
             "ControlBar should expose the three-second forward command")
-    require("onForwardRequested:   engine.seekBy(3000)" in read("plugins/PlayPlugin/qml/PlayerView.qml"),
+    require("onForwardRequested" in player_view and "engine.seekBy(3000)" in player_view,
             "PlayerView should map the forward command to a three-second relative seek")
     require("property bool canSeekForward: false" in control_bar_qml
             and "readonly property bool canSeekForward" not in control_bar_qml
-            and "canSeekForward: engine.canSeekForward"
-                in read("plugins/PlayPlugin/qml/PlayerView.qml"),
+            and "engine.canSeekForward" in player_view
+            and "enabled: root.canSeekForward" in control_bar_qml,
             "ControlBar should consume PlayerEngine forward-seek availability")
     require("<source>Forward 3 seconds</source>" in playplugin_translation
             and "<translation>快进 3 秒</translation>" in playplugin_translation,
@@ -226,8 +249,9 @@ def main() -> None:
     require("popupMinimumWidth: 112" in control_bar_qml
             and "popup.width:" not in control_bar_qml,
             "Playback-rate selector should configure the public popup width API")
-    require("playbackRate:  engine.playbackRate" in read("plugins/PlayPlugin/qml/PlayerView.qml")
-            and "engine.playbackRate = rate" in read("plugins/PlayPlugin/qml/PlayerView.qml"),
+    require("engine.playbackRate" in player_view and "engine.playbackRate=rate" in page_source
+            and "engine.canChangeRate" in player_view and "enabled: root.canChangeRate" in control_bar_qml
+            and "root.duration > 0 && !root.playbackRateChangePending" in control_bar_qml,
             "PlayerView should bind the confirmed rate and submit rate selections")
 
     require("media_sdk::playback_session" in cmake,

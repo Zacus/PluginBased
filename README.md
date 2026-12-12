@@ -2,7 +2,7 @@
 
 基于 Qt 6 / QML 的通用插件化应用宿主。以**应用面板**为主页，插件以卡片形式展示，点击进入；业务能力由插件提供，支持运行时动态加载 `.dll/.so` 插件。
 
-当前仓库同时包含一个播放领域的 Media SDK 演进实现：`PlayPlugin` 通过 SDK core 解封装/解码，通过独立帧通道把音视频帧交给 Qt 展示层或 SDK runtime，控制事件与帧数据通道已经解耦。
+仓库同时包含 Media SDK。`PlayPlugin` 在当前进程内保留播放会话，页面负责交互和视频输出。详见[播放器返回与恢复](#播放器返回与恢复)。
 
 ---
 
@@ -23,7 +23,8 @@ PluginBased/
 │   ├── CrashHandler.h/.cpp      # Crash 捕获（Windows MiniDump / Unix signal）
 │   └── qml/
 │       ├── main.qml             # 根窗口 + StackView 导航
-│       ├── HomePanel.qml        # 应用主页（插件卡片面板）
+│       ├── PluginPage.qml       # 加载插件页面，按栈顶状态通知活动项
+│       └── HomePanel.qml        # 应用主页（插件卡片面板）
 │
 ├── core/                        # 宿主核心接口
 │   ├── PluginManager.h/.cpp     # 插件管理器，QML_SINGLETON
@@ -197,21 +198,23 @@ language         = en_US    ; 默认 en_US，当前支持 en_US / zh_CN
 
 实现 `IAppPlugin` 通用插件接口，编译为动态库并在根目录 `plugins.json` 中启用后，即可从构建或发布包的 `plugins/` 目录加载。卡片面板会在 `pluginsReady` 信号触发后动态渲染插件卡片。
 
-宿主只负责插件加载、生命周期和页面路由；播放器、转码器或其他具体业务能力都由插件内部实现。当前 `PlayPlugin` 是一个自包含播放器插件，内部包含播放桥、音视频渲染、播放列表模型和 QML 界面；解封装、解码、硬解后端和 runtime 播放调度逐步收敛到 `sdk/`。
+宿主负责加载插件和页面导航。提供 QML 界面的插件可以在页面根对象实现 `function setHostActive(active)`。页面加载完毕、入栈过渡结束且仍在栈顶时，`PluginPage` 通知一次 `true`。离开或替换时通知已激活的页面 `false`。未实现该函数的插件沿用原有行为。插件仍需处理输出对象被直接销毁的情况。
+
+### 播放器返回与恢复
+
+`PlayPlugin` 在初始化时创建一个 `PlayPluginSession`。返回主页会销毁播放器页面，播放列表、当前项、媒体、进度、音量、静音、已确认倍率和列表抽屉开关由插件保留到关闭。应用重启后从默认状态开始。
+
+- 播放中返回主页会暂停。重新进入且新窗口的输出项绑定成功后，从暂停处继续，不补播离开时间。
+- 已手动暂停时保持暂停。离开前的定位请求完成后，新页面可显示对应预览。停止、播放失败或播放到结尾后不会自动播放。
+- 页面切换复用现有 SDK 会话。列表项由用户选择时才发起打开请求，页面重建只读取列表。连续快进以最近一次请求的位置为基准，定位与切速互斥。
 
 ### Media SDK 与播放链路
 
-播放链路按“控制事件”和“帧数据”拆分：
+- `sdk/media_core` 负责 FFmpeg 解封装、解码和帧存储。`sdk/media_playback_session` 编排打开、播放、暂停、定位、降级和结束。
+- `sdk/media_playback_runtime` 管理时钟、音视频同步、队列及排空。当前生产管线使用 macOS 的 `CoreAudioAudioOutput`。无平台音频后端时可以进入页面，打开媒体会提示错误。
+- `PlayerEngine` 和 `PlaybackPipeline` 通过 `SdkPlaybackAdapter` 调用 SDK。`QtRhiVideoPresenter` 缓存最新一帧，在 GUI 线程向当前 `FFmpegSurface` 提交，场景图负责绘制。
 
-- `sdk/media_core` 负责打开媒体、FFmpeg demux/decode、VideoToolbox 后端、帧格式封装和 `media_sdk::Player` 控制入口。
-- `media_sdk::IEventSink` 只传递控制事件，例如媒体信息、状态、seek 完成、进度、EOF 和错误。
-- `media_sdk::IDecodeFrameSink` 只传递解码后的音频/视频帧，返回结构化推帧状态，区分 accepted、backpressured、stale generation、cancelled 和 closed。
-- `plugins/PlayPlugin/src/playback/QtPlaybackAdapter` 是 Legacy Qt 播放链路的 SDK 边界，把 SDK frame sink 推入现有 Qt 帧队列，并把控制事件 marshal 回 Qt 对象线程。
-- `plugins/PlayPlugin/src/playback/PlaybackDataBridge` 管理 session/generation 过滤、可取消背压、EOF drain 和数据通道诊断。seek 取消和真正 stop/abort 使用不同状态，避免把旧 generation 唤醒误报为解码错误。
-- `sdk/media_playback_runtime` 提供 runtime 侧 A/V 时钟、渲染帧队列背压、present tracking、native fallback 和 mock player 测试覆盖。
-- `sdk/media_platform_audio_macos` 使用 AudioUnit/CoreAudio 输出音频，实时回调路径使用专用 ring buffer，避免在音频回调中走阻塞锁。
-
-当前 `PlayPlugin` 仍保留 Legacy Qt 展示链路，SDK runtime 可作为后续切换目标；插件层只做展示、QML 状态和 Qt RHI/Surface 对接，不再依赖通过 `PlayerEvent` 发送音视频帧。
+会话生命周期、线程边界和回归测试命令见[播放执行流程](plugins/PlayPlugin/PlayPluginExecutionFlow.md)。
 
 ### QML 类型注册
 
@@ -219,10 +222,11 @@ language         = en_US    ; 默认 en_US，当前支持 en_US / zh_CN
 |---|---|---|---|
 | `AppController` | `PluginBased 1.0` | `QML_SINGLETON` | `AppController.quit()` |
 | `PluginManager` | `PluginBased 1.0` | `QML_SINGLETON` | `PluginManager.pluginCount` |
-| `PlayerEngine` | `PlayPlugin 1.0` | `QML_ELEMENT` | `PlayerEngine { }` |
-| `PlaylistModel` | `PlayPlugin 1.0` | `QML_ELEMENT` | `PlaylistModel { }` |
+| `PlayerEngine` | `PlayPlugin 1.0` | `QML_ELEMENT` | `PlaybackContext.session.engine` |
+| `PlaylistModel` | `PlayPlugin 1.0` | `QML_ELEMENT` | `PlaybackContext.session.playlist` |
 | `FFmpegSurface` | `PlayPlugin 1.0` | `QML_ELEMENT` | 播放器视频输出项 |
-| `PlaybackContext` | `PlayPlugin 1.0` | `QML_SINGLETON` | 插件内部共享播放上下文 |
+| `PlaybackContext` | `PlayPlugin 1.0` | `QML_SINGLETON` | `session` 在初始化前和关闭时为空 |
+| `PlayPluginSession` | `PlayPlugin 1.0` | `QML_UNCREATABLE` | `PlaybackContext.session`，由插件创建 |
 | `MediaInfo` | `PlayPlugin 1.0` | `QML_UNCREATABLE` | 只读，由 C++ 创建 |
 
 ### Crash 捕获

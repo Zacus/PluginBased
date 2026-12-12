@@ -3,6 +3,8 @@
 #include "HardwareDecoderFactory.h"
 
 #include <chrono>
+#include <deque>
+#include <string_view>
 #include <utility>
 
 namespace media_sdk {
@@ -19,6 +21,37 @@ Result<OpenedMedia> success(OpenedMedia media)
 }
 
 } // namespace
+
+// File order in MOV can place a full second of video ahead of its matching audio.
+// The single decode worker must reach the audio before the runtime video queue fills.
+struct OpenedMedia::PacketReadAhead {
+    static constexpr std::size_t maxPackets = 128;
+    static constexpr std::size_t maxBytes = 8 * 1024 * 1024;
+    static std::size_t packetBytes(const AVPacket& packet)
+    {
+        auto size = packet.buf ? packet.buf->size : static_cast<std::size_t>(packet.size);
+        for (int i = 0; i < packet.side_data_elems; ++i) {
+            if (size > maxBytes || packet.side_data[i].size > maxBytes - size)
+                return maxBytes + 1;
+            size += packet.side_data[i].size;
+        }
+        return size;
+    }
+
+    int takeInput(AVPacket* packet)
+    {
+        av_packet_move_ref(packet, input.get());
+        input.reset();
+        return 0;
+    }
+
+    std::deque<AVPacketPtr> pending;
+    std::size_t bytes = 0;
+    AVPacketPtr input;
+    int status = 0;
+};
+
+OpenedMedia::OpenedMedia() = default;
 
 OpenedMedia::~OpenedMedia()
 {
@@ -37,6 +70,7 @@ OpenedMedia::OpenedMedia(OpenedMedia&& other) noexcept
     , audioChannelLayoutMask(other.audioChannelLayoutMask)
     , audioSampleFormat(other.audioSampleFormat)
     , activeVideoDecoderName(std::move(other.activeVideoDecoderName))
+    , m_readAhead(std::move(other.m_readAhead))
 {
     other.videoStreamIndex = -1;
     other.audioStreamIndex = -1;
@@ -59,6 +93,7 @@ OpenedMedia& OpenedMedia::operator=(OpenedMedia&& other) noexcept
     audioChannelLayoutMask = other.audioChannelLayoutMask;
     audioSampleFormat = other.audioSampleFormat;
     activeVideoDecoderName = std::move(other.activeVideoDecoderName);
+    m_readAhead = std::move(other.m_readAhead);
     other.videoStreamIndex = -1;
     other.audioStreamIndex = -1;
     return *this;
@@ -74,6 +109,64 @@ void OpenedMedia::resetVideoDecoder() noexcept
     }
     decoderBufferPool.reset();
     hardwareDecoder.reset();
+}
+
+int OpenedMedia::readPacket(AVPacket* packet)
+{
+    if (!m_readAhead)
+        return av_read_frame(formatContext.get(), packet);
+
+    auto& buffer = *m_readAhead;
+    auto* context = formatContext.get();
+    // The FIFO contains one stream only. Compare its head to the next packet of
+    // the other stream, never changing decode order within either stream.
+    while (buffer.status >= 0 && buffer.pending.size() < PacketReadAhead::maxPackets) {
+        if (!buffer.input) {
+            buffer.input = makePacket();
+            if (!buffer.input)
+                return AVERROR(ENOMEM);
+            buffer.status = av_read_frame(context, buffer.input.get());
+            if (buffer.status < 0) {
+                buffer.input.reset();
+                break;
+            }
+        }
+
+        const auto& next = *buffer.input;
+        if (next.stream_index != videoStreamIndex && next.stream_index != audioStreamIndex)
+            return buffer.takeInput(packet);
+        if (!buffer.pending.empty()) {
+            const auto& head = *buffer.pending.front();
+            if (head.stream_index != next.stream_index) {
+                if (head.dts == AV_NOPTS_VALUE || next.dts == AV_NOPTS_VALUE ||
+                    av_compare_ts(head.dts, context->streams[head.stream_index]->time_base,
+                                  next.dts, context->streams[next.stream_index]->time_base) <= 0) {
+                    break;
+                }
+                return buffer.takeInput(packet);
+            }
+        }
+        // An oversized input stays outside the FIFO until prior packets drain.
+        const auto size = PacketReadAhead::packetBytes(next);
+        if (size > PacketReadAhead::maxBytes - buffer.bytes)
+            break;
+        buffer.bytes += size;
+        buffer.pending.push_back(std::move(buffer.input));
+    }
+
+    if (!buffer.pending.empty()) {
+        buffer.bytes -= PacketReadAhead::packetBytes(*buffer.pending.front());
+        av_packet_move_ref(packet, buffer.pending.front().get());
+        buffer.pending.pop_front();
+        return 0;
+    }
+    return buffer.input ? buffer.takeInput(packet) : buffer.status;
+}
+
+void OpenedMedia::clearReadAhead()
+{
+    if (m_readAhead)
+        *m_readAhead = {};
 }
 
 Result<OpenedMedia> Demuxer::open(const std::filesystem::path& path,
@@ -115,6 +208,14 @@ Result<OpenedMedia> Demuxer::open(const std::filesystem::path& path,
                        "No decodable audio or video stream found");
     }
 
+    const auto* context = media.formatContext.get();
+    const auto* protocol = avio_find_protocol_name(pathString.c_str());
+    if (media.videoStreamIndex >= 0 && media.audioStreamIndex >= 0
+        && context->pb && (context->pb->seekable & AVIO_SEEKABLE_NORMAL)
+        && protocol && std::string_view(protocol) == "file"
+        && context->iformat && std::string_view(context->iformat->name).starts_with("mov,")) {
+        media.m_readAhead = std::make_unique<OpenedMedia::PacketReadAhead>();
+    }
     return success(std::move(media));
 }
 

@@ -16,6 +16,7 @@ Rectangle {
     property bool muted: false
     property real playbackRate: 1.0
     property bool playbackRateChangePending: false
+    property bool canChangeRate: false
     property bool playlistOpen: false
     readonly property bool showPlaylistButton: true
     property bool canSeekForward: false
@@ -61,14 +62,23 @@ Rectangle {
 
             Slider {
                 id: seekBar
+                objectName: "seekBar"
+                property bool dragging: false
                 Layout.fillWidth: true
                 from: 0.0
                 to: 1.0
                 value: seekBar.pressed ? seekBar.value
                                       : (root.duration > 0 ? root.position / root.duration : 0)
-                enabled: root.duration > 0
+                enabled: root.duration > 0 && !root.playbackRateChangePending
+                onEnabledChanged: if (!enabled) dragging = false
                 onPressedChanged: {
-                    if (!pressed && root.duration > 0)
+                    if (pressed) {
+                        dragging = enabled
+                        return
+                    }
+                    const commit = dragging && enabled && root.duration > 0
+                    dragging = false
+                    if (commit)
                         root.seekRequested(value * root.duration)
                 }
 
@@ -131,7 +141,7 @@ Rectangle {
                 iconText: "⏩"
                 tooltip: qsTr("Forward 3 seconds")
                 fontSize: 15
-                enabled: root.canSeekForward
+                enabled: root.canSeekForward && !root.playbackRateChangePending
                 onClicked: root.forwardRequested()
             }
 
@@ -154,9 +164,14 @@ Rectangle {
                 ]
                 textRole: "text"
                 valueRole: "value"
-                enabled: root.playbackState !== 0 && !root.playbackRateChangePending
+                enabled: root.canChangeRate
                 opacity: enabled ? 1.0 : 0.55
-                onActivated: root.playbackRateRequested(currentValue)
+                onEnabledChanged: if (!enabled && popup.visible) popup.close()
+                onActivated: {
+                    if (enabled)
+                        root.playbackRateRequested(currentValue)
+                    currentIndex = root.playbackRateIndex(root.playbackRate)
+                }
                 Component.onCompleted: currentIndex = root.playbackRateIndex(root.playbackRate)
 
                 contentItem: Text {
@@ -201,12 +216,17 @@ Rectangle {
 
             Slider {
                 id: volumeSlider
+                objectName: "volumeSlider"
                 from: 0.0
                 to: 1.0
                 value: root.muted ? 0 : root.volume
                 Layout.preferredWidth: 96
                 Layout.alignment: Qt.AlignVCenter
-                onMoved: root.volumeRequested(value)
+                // 辅助功能直接设置 value，静音时显示的 0 不能覆盖已保存音量。
+                onValueChanged: {
+                    if (enabled && !root.muted && Math.abs(value - root.volume) > 0.000001)
+                        root.volumeRequested(value)
+                }
 
                 background: Rectangle {
                     x: volumeSlider.leftPadding

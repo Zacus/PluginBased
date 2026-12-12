@@ -37,7 +37,6 @@ public:
             cv.notify_all();
             cv.wait(lock, [this]() { return !blockWrites; });
         }
-        ++writeCount;
         writtenBytes += buffer.bytes.size();
         lastWrittenBytes.assign(buffer.bytes.begin(), buffer.bytes.end());
         lastWritePts = buffer.pts;
@@ -53,6 +52,8 @@ public:
             snapshot.generation = buffer.generation;
             snapshot.valid = true;
         }
+        // Tests poll the atomic count before inspecting this write's metadata.
+        ++writeCount;
         return media_sdk::Result<void>::success();
     }
 
@@ -66,6 +67,8 @@ public:
     media_sdk::Result<void> resume() override
     {
         ++resumeCount;
+        if (onResume)
+            onResume();
         if (failResume) {
             return media_sdk::Result<void>::failure({
                 .code = media_sdk::MediaErrorCode::InternalStateError,
@@ -94,6 +97,8 @@ public:
                 firstWriteAfterFlush = true;
             }
         }
+        if (onFlush)
+            onFlush();
         cv.notify_all();
         return media_sdk::Result<void>::success();
     }
@@ -181,6 +186,8 @@ public:
     double lastWritePlaybackRate = 1.0;
     std::chrono::microseconds lastWritePts { 0 };
     media_sdk::runtime::Generation lastWriteGeneration = 0;
+    std::function<void()> onResume;
+    std::function<void()> onFlush;
     bool failResume = false;
     bool failFlush = false;
     bool blockWrites = false;
@@ -322,7 +329,6 @@ public:
         bool shouldCompleteDuringPresent = false;
         {
             std::lock_guard lock(mutex);
-            ++presentCount;
             lastFrame = std::move(frame);
             lastTiming = timing;
             lastPresentId = returnZeroPresentId ? 0 : ++nextPresentId;
@@ -330,6 +336,7 @@ public:
             completedId = lastPresentId;
             completedStatus = completeDuringPresentStatus;
             shouldCompleteDuringPresent = completeDuringPresent;
+            ++presentCount;
         }
         if (shouldCompleteDuringPresent && target) {
             target->onPresentComplete({
@@ -647,13 +654,15 @@ media_sdk::runtime::RuntimePlayer makePlayer(MockAudioOutput& audio, MockPresent
 media_sdk::runtime::RuntimePlayer makePlayer(
     MockAudioOutput& audio,
     MockPresenter& presenter,
-    media_sdk::runtime::RuntimePlayerConfig config)
+    media_sdk::runtime::RuntimePlayerConfig config,
+    MockRuntimeEvents* events = nullptr)
 {
     return media_sdk::runtime::RuntimePlayer(
         config,
         {
             .audioOutput = &audio,
             .videoPresenter = &presenter,
+            .events = events,
         });
 }
 
@@ -1026,9 +1035,10 @@ void failedResumeKeepsSeekGapClockPaused()
     audio.resetClockToZeroOnFlush = true;
     audio.setClock(1500ms, 1);
     MockPresenter presenter;
+    MockRuntimeEvents events;
     media_sdk::runtime::RuntimePlayerConfig config;
     config.maxSeekAudioGapFill = 10ms;
-    auto player = makePlayer(audio, presenter, config);
+    auto player = makePlayer(audio, presenter, config, &events);
     assert(player.open().ok());
 
     player.pause();
@@ -1047,7 +1057,38 @@ void failedResumeKeepsSeekGapClockPaused()
     assert(clock.valid);
     assert(clock.generation == 2);
     assert(clock.position == 100ms);
+    assert(clock.paused);
     assert(audio.writeCount == 0);
+    assert(events.errorCount == 1);
+    assert(events.lastError.message == "audio resume failed");
+}
+
+void supersededResumeDoesNotAffectTheNextGeneration()
+{
+    MockAudioOutput audio;
+    MockPresenter presenter;
+    MockRuntimeEvents events;
+    auto player = makePlayer(audio, presenter, events);
+    assert(player.open().ok());
+    player.pause();
+
+    audio.onResume = [&player]() { player.seek(500ms); };
+    player.resume();
+    assert(player.timeline().generation == 2);
+    assert(player.clock().paused);
+
+    audio.failResume = true;
+    player.resume();
+    assert(player.timeline().generation == 3);
+    assert(player.clock().paused);
+    assert(events.errorCount == 0);
+
+    audio.onResume = {};
+    audio.failResume = false;
+    player.notifyPresenterFailure(media_sdk::runtime::PresentStatus::DeviceLost);
+    player.completeSeek(1, 4);
+    assert(player.clock().paused);
+    assert(audio.resumeCount == 3);
 }
 
 void audioFramesAreWrittenToInjectedAudioOutput()
@@ -1066,7 +1107,7 @@ void audioFramesAreWrittenToInjectedAudioOutput()
     assert(player.diagnostics().audioQueued == 1);
     assert(player.diagnostics().audioQueueHighWatermark >= 1);
     assert(player.diagnostics().audioBackpressureCount == 0);
-    assert(player.diagnostics().audioWritten == 1);
+    assert(waitUntil([&player]() { return player.diagnostics().audioWritten == 1; }));
 }
 
 void audioWritesCarryConfiguredPlaybackRate()
@@ -1105,6 +1146,7 @@ void tempoProcessorSupportsZeroAndMultipleOutputBuffers()
     tempo.mode = MockAudioTempoProcessor::ProcessMode::SplitOutput;
     discardFramePushResult(player.enqueueAudio(runtimeAudio(1, 1, 20ms)));
     assert(waitUntil([&audio]() { return audio.writeCount == 2; }));
+    assert(waitUntil([&player]() { return player.diagnostics().audioWritten == 2; }));
     const auto diagnostics = player.diagnostics();
     assert(diagnostics.audioTempoInputSamples == 32);
     assert(diagnostics.audioTempoOutputSamples == 16);
@@ -1405,7 +1447,7 @@ void videoWaitDecisionDelaysAndEventuallyPresentsSameFrame()
     audio.setClock(5ms, 1);
     assert(waitUntil([&presenter]() { return presenter.presentCount == 1; }));
     assert(player.diagnostics().videoWaited >= 1);
-    assert(player.diagnostics().videoPresented == 1);
+    assert(waitUntil([&player]() { return player.diagnostics().videoPresented == 1; }));
 }
 
 void videoOnlyPlaybackUsesMonotonicClockWhenAudioClockIsDisabled()
@@ -1546,9 +1588,9 @@ void skippedPresentConsumesFrameWithoutBackpressuringNextFrame()
     discardFramePushResult(player.enqueueVideo(runtimeVideo(1, 1, 101ms)));
     assert(waitUntil([&presenter]() { return presenter.presentCount == 2; }));
 
-    const auto diagnostics = player.diagnostics();
-    assert(diagnostics.videoPresented == 2);
-    assert(diagnostics.nativeFallbacks == 0);
+    // The runtime records the result only after present() returns.
+    assert(waitUntil([&player]() { return player.diagnostics().videoPresented == 2; }));
+    assert(player.diagnostics().nativeFallbacks == 0);
 }
 
 void earlyPresenterCompletionBeforeTrackDoesNotDeadlockBackpressure()
@@ -1568,9 +1610,9 @@ void earlyPresenterCompletionBeforeTrackDoesNotDeadlockBackpressure()
     discardFramePushResult(player.enqueueVideo(runtimeVideo(1, 1, 101ms)));
     assert(waitUntil([&presenter]() { return presenter.presentCount == 2; }));
 
-    const auto diagnostics = player.diagnostics();
-    assert(diagnostics.videoPresented == 2);
-    assert(diagnostics.nativeFallbacks == 0);
+    // The runtime records the result only after present() returns.
+    assert(waitUntil([&player]() { return player.diagnostics().videoPresented == 2; }));
+    assert(player.diagnostics().nativeFallbacks == 0);
 }
 
 void earlyPresenterFailureBeforeTrackStillRequestsFallback()
@@ -2084,6 +2126,116 @@ void oldGenerationDeviceLostDoesNotInterruptCurrentPlayback()
     assert(presenter.clearCount == 0);
 }
 
+void lateFallbackFlushPreservesNewSeekQueues()
+{
+    MockAudioOutput audio;
+    MockPresenter presenter;
+    MockRuntimeEvents events;
+    auto player = makePlayer(audio, presenter, events);
+    assert(player.open().ok());
+    std::promise<void> entered;
+    std::promise<void> release;
+    auto released = release.get_future();
+    audio.onFlush = [&] {
+        if (audio.flushCount == 1) {
+            entered.set_value();
+            assert(released.wait_for(2s) == std::future_status::ready);
+        }
+    };
+    auto worker = std::async(std::launch::async, [&] {
+        player.notifyPresenterFailure(media_sdk::runtime::PresentStatus::DeviceLost);
+    });
+    assert(entered.get_future().wait_for(1s) == std::future_status::ready);
+    player.seek(500ms);
+    release.set_value();
+    worker.get();
+    audio.onFlush = {};
+    assert(player.timeline().generation == 3);
+    assert(player.enqueueVideo(runtimeVideo(1, 3, 500ms)).status
+           == media_sdk::runtime::RuntimeFramePushStatus::Accepted);
+    assert(player.enqueueAudio(runtimeAudio(1, 3, 500ms)).status
+           == media_sdk::runtime::RuntimeFramePushStatus::Accepted);
+    assert(presenter.clearCount == 0);
+    assert(events.fallbackRequestCount == 0);
+}
+
+void pausedFallbackDoesNotStartAudio(bool pauseBeforeFallback)
+{
+    MockAudioOutput audio;
+    MockPresenter presenter;
+    MockRuntimeEvents events;
+    auto player = makePlayer(audio, presenter, events);
+    assert(player.open().ok());
+    if (pauseBeforeFallback)
+        player.pause();
+    player.notifyPresenterFailure(media_sdk::runtime::PresentStatus::DeviceLost);
+    assert(events.fallbackRequestCount == 1);
+    if (!pauseBeforeFallback)
+        player.pause();
+    const auto resumes = audio.resumeCount.load();
+
+    player.completeSeek(1, 2);
+    assert(audio.resumeCount == resumes);
+    assert(player.clock().paused);
+    assert(player.enqueueVideo(runtimeVideo(1, 2, 100ms)).status
+           == media_sdk::runtime::RuntimeFramePushStatus::Accepted);
+    assert(waitUntil([&player]() { return player.diagnostics().cpuPresented == 1; }));
+    assert(player.enqueueVideo(runtimeVideo(1, 2, 140ms)).status
+           == media_sdk::runtime::RuntimeFramePushStatus::Cancelled);
+    assert(audio.resumeCount == resumes);
+
+    player.resume();
+    assert(audio.resumeCount == resumes + 1);
+    assert(!player.clock().paused);
+}
+
+void resumeDuringFallbackWaitsForCurrentSeek()
+{
+    MockAudioOutput audio;
+    MockPresenter presenter;
+    MockRuntimeEvents events;
+    auto player = makePlayer(audio, presenter, events);
+    assert(player.open().ok());
+    player.pause();
+    player.notifyPresenterFailure(media_sdk::runtime::PresentStatus::DeviceLost);
+    player.resume();
+    player.completeSeek(1, 1);
+    assert(audio.resumeCount == 1);
+    player.completeSeek(1, 2);
+    assert(audio.resumeCount == 2);
+    assert(!player.clock().paused);
+}
+
+void pauseDuringFallbackResumeWins()
+{
+    MockAudioOutput audio;
+    MockPresenter presenter;
+    auto player = makePlayer(audio, presenter);
+    assert(player.open().ok());
+    player.notifyPresenterFailure(media_sdk::runtime::PresentStatus::DeviceLost);
+    const auto pauses = audio.pauseCount.load();
+    audio.onResume = [&player]() { player.pause(); };
+    player.completeSeek(1, 2);
+    assert(player.clock().paused);
+    assert(audio.pauseCount > pauses);
+}
+
+void failedFallbackResumeIsReportedOnce()
+{
+    MockAudioOutput audio;
+    MockPresenter presenter;
+    MockRuntimeEvents events;
+    auto player = makePlayer(audio, presenter, events);
+    assert(player.open().ok());
+    player.notifyPresenterFailure(media_sdk::runtime::PresentStatus::DeviceLost);
+    audio.failResume = true;
+    player.completeSeek(1, 2);
+    player.completeSeek(1, 2);
+    assert(player.clock().paused);
+    assert(events.errorCount == 1);
+    assert(events.lastError.message == "audio resume failed");
+}
+
 void fallbackSeekCompletionResumesAudioAndVideoScheduling()
 {
     MockAudioOutput audio;
@@ -2108,15 +2260,15 @@ void fallbackSeekCompletionResumesAudioAndVideoScheduling()
     discardFramePushResult(player.enqueueVideo(runtimeVideo(1, 2, 100ms)));
     assert(waitUntil([&presenter]() { return presenter.presentCount == 2; }));
 
-    const auto diagnostics = player.diagnostics();
-    assert(diagnostics.nativeFallbacks == 1);
-    assert(diagnostics.cpuPresented == 1);
+    assert(waitUntil([&player]() { return player.diagnostics().cpuPresented == 1; }));
+    assert(player.diagnostics().nativeFallbacks == 1);
 }
 
 } // namespace
 
 int main()
 {
+    lateFallbackFlushPreservesNewSeekQueues();
     runtimePlayerConfigKeepsLegacyPositionalAudioClockField();
     runtimeSyncConfigKeepsLegacyPositionalMaxDropField();
     openStartsNewSessionAndResetsQueues();
@@ -2134,6 +2286,7 @@ int main()
     pausedSeekAudioGapPreservesTargetAudioUntilResume();
     largeSeekAudioGapUsesSyntheticClockUntilAudioStarts();
     failedResumeKeepsSeekGapClockPaused();
+    supersededResumeDoesNotAffectTheNextGeneration();
     audioFramesAreWrittenToInjectedAudioOutput();
     audioWritesCarryConfiguredPlaybackRate();
     tempoProcessorSupportsZeroAndMultipleOutputBuffers();
@@ -2175,5 +2328,10 @@ int main()
     queuedPresenterResultWithZeroIdTriggersFallback();
     oldGenerationDeviceLostDoesNotInterruptCurrentPlayback();
     fallbackSeekCompletionResumesAudioAndVideoScheduling();
+    pausedFallbackDoesNotStartAudio(true);
+    pausedFallbackDoesNotStartAudio(false);
+    resumeDuringFallbackWaitsForCurrentSeek();
+    pauseDuringFallbackResumeWins();
+    failedFallbackResumeIsReportedOnce();
     fallbackPendingRejectsOldGenerationFramesAsStale();
 }

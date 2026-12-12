@@ -14,12 +14,14 @@
 namespace media_sdk {
 
 struct OpenedMedia {
-    OpenedMedia() = default;
+    OpenedMedia();
     ~OpenedMedia();
     OpenedMedia(const OpenedMedia&) = delete;
     OpenedMedia& operator=(const OpenedMedia&) = delete;
     OpenedMedia(OpenedMedia&& other) noexcept;
     OpenedMedia& operator=(OpenedMedia&& other) noexcept;
+    int readPacket(AVPacket* packet);
+    void clearReadAhead();
 
     AVFormatContextPtr formatContext;
     AVCodecContextPtr videoCodecContext;
@@ -35,6 +37,9 @@ struct OpenedMedia {
     std::string activeVideoDecoderName = "software";
 
 private:
+    friend class Demuxer;
+    struct PacketReadAhead;
+    std::unique_ptr<PacketReadAhead> m_readAhead;
     void resetVideoDecoder() noexcept;
 };
 

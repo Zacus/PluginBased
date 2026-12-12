@@ -13,6 +13,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
 #include <utility>
 
 namespace media_sdk::session {
@@ -341,8 +342,15 @@ struct PlaybackSession::Impl final
         }
 
         auto handles = currentHandles();
-        if (handles.runtimePlayer)
+        if (handles.runtimePlayer) {
             handles.runtimePlayer->resume();
+            // A failed device resume can synchronously deliver onRuntimeError().
+            std::lock_guard lock(m_mutex);
+            if (runtimePlayer != handles.runtimePlayer || core != handles.corePlayer
+                || commandState != PlaybackCommandState::Playing) {
+                return;
+            }
+        }
         if (handles.corePlayer)
             handles.corePlayer->play();
     }
@@ -414,12 +422,18 @@ struct PlaybackSession::Impl final
         if (position < std::chrono::milliseconds { 0 })
             return sessionFailure(MediaErrorCode::SeekFailed, "Cannot seek to a negative position");
 
-        auto handles = currentHandles();
+        Handles handles;
+        SeekRequestId requestId = 0;
+        PlaybackCommandState stateBeforeSeek;
+        {
+            std::lock_guard lock(m_mutex);
+            handles = { core, runtimePlayer };
+            stateBeforeSeek = commandState;
+            requestId = ++lastSeekRequestId;
+        }
         if (!handles.corePlayer)
             return sessionFailure(MediaErrorCode::InternalStateError, "PlaybackSession is not open");
 
-        const auto stateBeforeSeek = playbackCommandState();
-        const auto requestId = nextSeekRequestId();
         const bool resumeAfterSeek = mode == SeekPlaybackMode::ResumePlayback
             || stateBeforeSeek == PlaybackCommandState::Playing;
         if (handles.runtimePlayer) {
@@ -442,7 +456,24 @@ struct PlaybackSession::Impl final
                     return rateResult;
                 }
             } else {
+                // RuntimePlayer::seek is void. A failed device flush reports
+                // synchronously, after advancing the timeline but before
+                // beginSeek can install that timeline in the router.
+                {
+                    std::lock_guard lock(m_mutex);
+                    submittingSeek = { std::this_thread::get_id(), requestId, runtimeTimelineBeforeSeek };
+                }
                 handles.runtimePlayer->seek(targetPosition);
+                std::optional<MediaError> failure;
+                {
+                    std::lock_guard lock(m_mutex);
+                    failure = std::move(submittingSeek.failure);
+                    submittingSeek = {};
+                }
+                if (failure) {
+                    stopLocked();
+                    return Result<void>::failure(std::move(*failure));
+                }
             }
             eventRouter.beginSeek(handles.runtimePlayer->timeline(), position, requestId);
         } else {
@@ -834,8 +865,19 @@ private:
         const auto handles = currentHandles();
         if (!handles.runtimePlayer)
             return;
-        const auto coreMetadata = timelineState.coreForRuntimeTimeline(
-            handles.runtimePlayer->timeline());
+        const auto timeline = handles.runtimePlayer->timeline();
+        {
+            std::lock_guard lock(m_mutex);
+            if (runtimePlayer == handles.runtimePlayer
+                && submittingSeek.caller == std::this_thread::get_id()
+                && submittingSeek.requestId == lastSeekRequestId
+                && timeline.sessionId == submittingSeek.previous.sessionId
+                && timeline.generation > submittingSeek.previous.generation) {
+                submittingSeek.failure = std::move(error);
+                return;
+            }
+        }
+        const auto coreMetadata = eventRouter.runtimeErrorSource(timeline);
         if (!coreMetadata.has_value())
             return;
         {
@@ -857,20 +899,26 @@ private:
             .sessionId = action.sessionId,
             .generation = action.generation,
         };
-        const auto coreMetadata = timelineState.coreForRuntimeSession(fallbackTimeline.sessionId);
+        const auto currentRuntime = currentRuntimePlayer();
+        if (!currentRuntime || !sameTimeline(currentRuntime->timeline(), fallbackTimeline))
+            return;
+        const auto coreMetadata = eventRouter.fallbackSource(fallbackTimeline.sessionId);
         if (!coreMetadata.has_value())
             return;
 
         std::filesystem::path path;
         PlayerConfig fallbackCoreConfig;
         std::shared_ptr<detail::PlaybackSessionFactories> currentFactories;
+        const auto fallbackPosition =
+            std::chrono::duration_cast<std::chrono::milliseconds>(action.resumePosition);
+        SeekRequestId requestId = 0;
         {
             std::lock_guard lock(m_mutex);
             if (handledFallbackTimeline.has_value()
                 && sameTimeline(*handledFallbackTimeline, fallbackTimeline)) {
                 return;
             }
-            if (currentPath.empty() || !factories || !factories->createCore)
+            if (runtimePlayer != currentRuntime || currentPath.empty() || !factories || !factories->createCore)
                 return;
 
             handledFallbackTimeline = fallbackTimeline;
@@ -879,17 +927,26 @@ private:
             path = currentPath;
             fallbackCoreConfig = config.core;
             currentFactories = factories;
+            requestId = ++lastSeekRequestId;
+            eventRouter.beginFallbackSeek(fallbackTimeline, fallbackPosition, requestId);
         }
-
-        const auto fallbackPosition =
-            std::chrono::duration_cast<std::chrono::milliseconds>(action.resumePosition);
-        const auto requestId = nextSeekRequestId();
-        eventRouter.beginFallbackSeek(fallbackTimeline, fallbackPosition, requestId);
 
         auto fallbackCore = currentFactories->createCore(
             fallbackCoreConfig,
             static_cast<IEventSink&>(*this),
             static_cast<IDecodeFrameSink&>(*this));
+        // A stop or a newer seek can overtake both factory creation and open.
+        // Never take m_discontinuityMutex here: stop may be joining this worker.
+        const auto currentLocked = [&] {
+            return runtimePlayer == currentRuntime && core && lastSeekRequestId == requestId
+                && commandState != PlaybackCommandState::Error;
+        };
+        const auto stillCurrent = [&] {
+            std::lock_guard lock(m_mutex);
+            return currentLocked();
+        };
+        if (!sameTimeline(currentRuntime->timeline(), fallbackTimeline) || !stillCurrent())
+            return;
         if (!fallbackCore) {
             emitError(*coreMetadata,
                       makeSessionError(MediaErrorCode::InternalStateError,
@@ -897,34 +954,49 @@ private:
             return;
         }
 
+        // Publish only after open is queued. A concurrent seek must never be
+        // submitted to a core that has no media or pending open command.
+        const auto openResult = fallbackCore->open(path);
+        if (!openResult.ok()) {
+            if (stillCurrent())
+                emitError(*coreMetadata, openResult.error());
+            return;
+        }
         std::shared_ptr<detail::IPlaybackSessionCorePlayer> previousCore;
         {
             std::lock_guard lock(m_mutex);
-            previousCore = std::move(core);
-            core = fallbackCore;
+            if (currentLocked())
+                previousCore = std::exchange(core, fallbackCore);
         }
-        if (previousCore)
-            previousCore->stop();
-
-        const auto openResult = fallbackCore->open(path);
-        if (!openResult.ok()) {
-            emitError(*coreMetadata, openResult.error());
+        if (!previousCore) {
+            fallbackCore->stop();
             return;
         }
-
-        fallbackCore->play();
+        previousCore->stop();
+        if (!stillCurrent())
+            return;
+        // A newly opened core is paused. Preserve that state for video preroll:
+        // a playing seek followed by pause may finish on audio alone.
+        const bool pausedAtSeek = playbackCommandState() == PlaybackCommandState::Paused;
+        if (!pausedAtSeek) {
+            fallbackCore->play();
+            if (!stillCurrent())
+                return;
+        }
         const auto seekResult = fallbackCore->seek(
             fallbackPosition,
-            SeekPlaybackMode::ResumePlayback,
+            pausedAtSeek ? SeekPlaybackMode::PreservePlaybackState : SeekPlaybackMode::ResumePlayback,
             requestId);
+        if (!stillCurrent())
+            return;
         if (!seekResult.ok()) {
             emitError(*coreMetadata, seekResult.error());
             return;
         }
-        if (playbackCommandState() == PlaybackCommandState::Paused)
+        if (!pausedAtSeek && playbackCommandState() == PlaybackCommandState::Paused)
             fallbackCore->pause();
 
-        if (dependencies.events)
+        if (dependencies.events && stillCurrent())
             dependencies.events->onNativeRenderingFailed();
         notifyRuntimeDiagnostics();
     }
@@ -932,18 +1004,23 @@ private:
     void synchronizeRuntimePlaybackState(
         const std::shared_ptr<detail::IPlaybackSessionRuntimePlayer>& runtime) const
     {
-        PlaybackCommandState state = PlaybackCommandState::Idle;
-        {
-            std::lock_guard lock(m_mutex);
-            if (runtimePlayer != runtime)
+        // stop() can be joining this worker while holding m_discontinuityMutex.
+        // Reconcile changes after each unlocked device call instead of taking that lock.
+        std::unique_lock lock(m_mutex);
+        while (runtimePlayer == runtime) {
+            const auto state = commandState;
+            lock.unlock();
+            if (state == PlaybackCommandState::Paused)
+                runtime->pause();
+            else if (state == PlaybackCommandState::Playing)
+                runtime->resume();
+            else
                 return;
-            state = commandState;
-        }
 
-        if (state == PlaybackCommandState::Paused)
-            runtime->pause();
-        else if (state == PlaybackCommandState::Playing)
-            runtime->resume();
+            lock.lock();
+            if (state == commandState)
+                return;
+        }
     }
 
     PlaybackCommandState playbackCommandState() const
@@ -998,6 +1075,12 @@ private:
     std::optional<runtime::RuntimeTimeline> handledFallbackTimeline;
     std::uint64_t lifecycleEpoch = 0;
     SeekRequestId lastSeekRequestId = 0;
+    struct RuntimeSeekCall {
+        std::thread::id caller;
+        SeekRequestId requestId = 0;
+        runtime::RuntimeTimeline previous {};
+        std::optional<MediaError> failure;
+    } submittingSeek;
     PlaybackCommandState commandState = PlaybackCommandState::Idle;
 };
 

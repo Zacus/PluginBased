@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <optional>
@@ -128,7 +129,110 @@ void testDemuxerOpensFileAndStreamDecoderReadsFrame()
     assert(decodedFrames > 0);
     assert(firstPts != AV_NOPTS_VALUE);
 
+    media = {};
     std::filesystem::remove(samplePath);
+}
+
+std::filesystem::path writeVideoBurstMov(int frames, int fps, int width)
+{
+    const auto path = std::filesystem::temp_directory_path()
+        / ("media_sdk_burst_" +
+           std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".mov");
+    AVFormatContext* out = nullptr;
+    assert(avformat_alloc_output_context2(&out, nullptr, "mov", path.string().c_str()) >= 0);
+    auto* video = avformat_new_stream(out, nullptr);
+    assert(video);
+    video->time_base = { 1, fps };
+    video->codecpar->codec_type = AVMEDIA_TYPE_VIDEO;
+    video->codecpar->codec_id = AV_CODEC_ID_RAWVIDEO;
+    video->codecpar->format = AV_PIX_FMT_RGB24;
+    video->codecpar->width = width;
+    video->codecpar->height = width;
+    auto* audio = avformat_new_stream(out, nullptr);
+    assert(audio);
+    audio->time_base = { 1, 8000 };
+    audio->codecpar->codec_type = AVMEDIA_TYPE_AUDIO;
+    audio->codecpar->codec_id = AV_CODEC_ID_PCM_S16LE;
+    audio->codecpar->sample_rate = 8000;
+    audio->codecpar->ch_layout = AV_CHANNEL_LAYOUT_MONO;
+    audio->codecpar->bits_per_coded_sample = 16;
+    audio->codecpar->block_align = 2;
+    assert(avio_open(&out->pb, path.string().c_str(), AVIO_FLAG_WRITE) >= 0);
+    assert(avformat_write_header(out, nullptr) >= 0);
+    // Deliberately retain file order V...V A...A for two bursts.
+    for (int burst = 0; burst < 2; ++burst) {
+        for (auto* stream : { video, audio }) {
+            for (int i = 0; i < frames; ++i) {
+                auto packet = media_sdk::makePacket();
+                const int bytes = stream == video ? width * width * 3 : 8000 / fps * 2;
+                assert(av_new_packet(packet.get(), bytes) >= 0);
+                const int sequence = burst * frames + i;
+                std::memset(packet->data, sequence, packet->size);
+                packet->stream_index = stream->index;
+                packet->pts = packet->dts = av_rescale_q(sequence, { 1, fps }, stream->time_base);
+                packet->duration = av_rescale_q(1, { 1, fps }, stream->time_base);
+                packet->flags = AV_PKT_FLAG_KEY;
+                assert(av_write_frame(out, packet.get()) >= 0);
+            }
+        }
+    }
+    assert(av_write_trailer(out) >= 0);
+    avio_closep(&out->pb);
+    avformat_free_context(out);
+    return path;
+}
+
+void checkVideoBurst(int frames, int fps, int width, bool expectInterleaving)
+{
+    const auto path = writeVideoBurstMov(frames, fps, width);
+    media_sdk::Demuxer demuxer;
+    auto opened = demuxer.open(path);
+    assert(opened.ok());
+    auto& media = opened.value();
+    assert(media.audioStreamIndex >= 0 && media.videoStreamIndex >= 0);
+    auto packet = media_sdk::makePacket();
+    int videoCount = 0;
+    int audioSamples = 0;
+    int result = 0;
+    while ((result = media.readPacket(packet.get())) >= 0) {
+        if (packet->stream_index == media.videoStreamIndex) {
+            assert(packet->data[0] == static_cast<std::uint8_t>(videoCount));
+            // Eight video slots cannot absorb a 16-frame burst before the audio clock advances.
+            if (expectInterleaving)
+                assert(videoCount * 8000 / fps <= audioSamples);
+            ++videoCount;
+        } else {
+            assert(packet->stream_index == media.audioStreamIndex);
+            assert(packet->dts == audioSamples);
+            audioSamples += packet->size / 2;
+        }
+        av_packet_unref(packet.get());
+    }
+    assert(result == AVERROR_EOF && videoCount == 2 * frames);
+    assert(audioSamples == videoCount * 8000 / fps);
+
+    for (int i = 0; i < 2; ++i) {
+        assert(av_seek_frame(media.formatContext.get(), media.videoStreamIndex, 0,
+                             AVSEEK_FLAG_BACKWARD) >= 0);
+        media.clearReadAhead();
+        assert(media.readPacket(packet.get()) >= 0);
+        assert(packet->dts == 0);
+        av_packet_unref(packet.get());
+        assert(media.readPacket(packet.get()) >= 0);
+        if (expectInterleaving)
+            assert(packet->dts == 0);
+        av_packet_unref(packet.get());
+    }
+    media = {};
+    std::filesystem::remove(path);
+}
+
+void testInterleavingPreservesPacketOrder()
+{
+    checkVideoBurst(16, 25, 16, true);
+    // When the packet count or byte budget runs out, still deliver all packets in stream order.
+    checkVideoBurst(160, 200, 16, false);
+    checkVideoBurst(16, 25, 512, false);
 }
 
 void testDemuxerReportsMissingFile()
@@ -268,6 +372,7 @@ void testDecodePerformanceReportsFramePushOnlyActivity()
 int main()
 {
     testDemuxerOpensFileAndStreamDecoderReadsFrame();
+    testInterleavingPreservesPacketOrder();
     testDemuxerReportsMissingFile();
     testOpenedMediaMovesAndClosesCodecBeforeDecoderPool();
     testDecoderBufferPoolPolicyDefaultsToEnabled();

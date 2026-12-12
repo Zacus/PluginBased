@@ -1,7 +1,6 @@
 #pragma once
 
 #include "media_sdk/session/PlaybackSession.h"
-#include "playback/PendingSeekRequests.h"
 
 #include <QObject>
 #include <QUrl>
@@ -12,6 +11,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 
 class ISdkPlaybackSession {
 public:
@@ -55,6 +55,9 @@ public:
     ~SdkPlaybackAdapter() override;
 
     void openFile(const QUrl& url);
+    // Synchronous access is restricted to the adapter's QObject thread.
+    [[nodiscard]] bool tryOpenFile(const QUrl& url);
+    [[nodiscard]] bool hasOpenSession() const;
     void setPaused(bool paused);
     void seek(qint64 positionMs, int generation, bool resumeAfterSeek = false);
     void stopDecoding();
@@ -71,7 +74,7 @@ signals:
                         quint64 channelLayoutMask,
                         int sampleFmt,
                         const QString& format);
-    void errorOccurred(const QString& message);
+    void errorOccurred(const QString& message, bool fatal = true);
     void endOfFile();
     void positionChanged(qint64 posMs);
     void seekCompleted(int generation, int serial);
@@ -83,14 +86,33 @@ signals:
 private:
     class SessionEventBridge;
 
+    struct PendingSeek {
+        std::chrono::milliseconds requestedPosition;
+        int generation;
+    };
+
+    struct CommandSnapshot {
+        std::uint64_t eventSerial;
+        std::uint64_t commandSerial;
+        std::optional<int> seekGeneration;
+        bool rateChangePending;
+    };
+
+    CommandSnapshot snapshotCommand(std::uint64_t eventSerial,
+                                    const media_sdk::SeekCompletedEvent* completion = nullptr) const;
+    bool acceptsCommand(const CommandSnapshot& command) const;
+    bool acceptsEof(const CommandSnapshot& command) const;
+    void finishSeek(const CommandSnapshot& command);
+    void finishRateChange(double playbackRate);
+    void reportRateFailure(const QString& message, bool fatal = false);
     void postSessionEvent(const media_sdk::PlayerEvent& event, std::uint64_t eventSerial);
     void postRuntimeDiagnostics(media_sdk::runtime::RuntimeDiagnostics diagnostics,
                                 std::uint64_t eventSerial);
     void postNativeRenderingFailed(std::uint64_t eventSerial);
-    void handleSessionEvent(media_sdk::PlayerEvent event, std::uint64_t eventSerial);
+    void handleSessionEvent(const media_sdk::PlayerEvent& event, const CommandSnapshot& command);
     void handleRuntimeDiagnostics(media_sdk::runtime::RuntimeDiagnostics diagnostics,
                                   std::uint64_t eventSerial);
-    void handleNativeRenderingFailed(std::uint64_t eventSerial);
+    void handleNativeRenderingFailed(const CommandSnapshot& command);
     media_sdk::session::PlaybackSessionConfig sessionConfig() const;
     bool acceptsEventSerial(std::uint64_t eventSerial) const;
 
@@ -101,13 +123,17 @@ private:
     SdkPlaybackSessionFactory m_sessionFactory;
     std::unique_ptr<ISdkPlaybackSession> m_session;
     std::unique_ptr<SessionEventBridge> m_sessionEventBridge;
-    PendingSeekRequests<int> m_pendingSeekRequests;
+    // Only the latest seek can complete. SDK workers snapshot it under m_mutex
+    // before posting to the QObject thread, which owns all session mutations.
+    std::optional<PendingSeek> m_pendingSeek;
     std::uint64_t m_eventSerial = 0;
+    std::uint64_t m_commandSerial = 0;
+    // A rate preference at drained EOF changes the command but keeps the timeline.
+    std::uint64_t m_lastDiscontinuity = 0;
     bool m_directNativeVideoEnabled = false;
     bool m_paused = false;
     float m_volume = 1.0f;
     bool m_muted = false;
     double m_confirmedPlaybackRate = media_sdk::runtime::kDefaultPlaybackRate;
-    double m_configuredPlaybackRate = media_sdk::runtime::kDefaultPlaybackRate;
     bool m_rateChangePending = false;
 };

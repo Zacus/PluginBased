@@ -50,6 +50,7 @@ qt_add_qml_module(PluginBasedApp
     OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/PluginBased"
     QML_FILES
         qml/main.qml
+        qml/PluginPage.qml
         qml/HomePanel.qml
         qml/AboutDialog.qml
     SOURCES

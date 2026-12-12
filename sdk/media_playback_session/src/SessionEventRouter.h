@@ -56,8 +56,9 @@ public:
             m_coreEofQueued = false;
             m_suppressMediaInfoUntilSeek = false;
             m_acceptsUnopenedErrors = true;
+            m_runtimeEventSource.reset();
+            m_timeline.clear();
         }
-        m_timeline.clear();
     }
 
     void beginSeek(runtime::RuntimeTimeline runtimeTimeline)
@@ -126,8 +127,9 @@ public:
             m_coreEofQueued = false;
             m_suppressMediaInfoUntilSeek = false;
             m_acceptsUnopenedErrors = false;
+            m_runtimeEventSource.reset();
+            m_timeline.clear();
         }
-        m_timeline.clear();
     }
 
     void onEvent(const PlayerEvent& event) override
@@ -174,6 +176,33 @@ public:
 
         std::lock_guard lock(m_mutex);
         return m_acceptsUnopenedErrors && !m_timeline.hasAcceptedTimeline();
+    }
+
+    std::optional<EventMetadata> runtimeErrorSource(runtime::RuntimeTimeline timeline) const
+    {
+        std::lock_guard lock(m_mutex);
+        if (m_timeline.hasAcceptedTimeline())
+            return m_timeline.coreForRuntimeTimeline(timeline);
+        // Current device errors still need a source while opening or seeking.
+        if (!m_acceptsUnopenedErrors)
+            return std::nullopt;
+        if (m_pendingSeekTimeline
+            && (m_pendingSeekTimeline->sessionId != timeline.sessionId
+                || m_pendingSeekTimeline->generation != timeline.generation)) {
+            return std::nullopt;
+        }
+        return m_runtimeEventSource;
+    }
+
+    std::optional<EventMetadata> fallbackSource(runtime::SessionId sessionId) const
+    {
+        std::lock_guard lock(m_mutex);
+        // A fallback advances the runtime generation and supersedes a pending seek or rate change.
+        if (m_pendingSeekTimeline && m_pendingSeekTimeline->sessionId == sessionId
+            && !m_suppressMediaInfoUntilSeek) {
+            return m_runtimeEventSource;
+        }
+        return m_timeline.coreForRuntimeSession(sessionId);
     }
 
     void onEndOfStreamPresented(runtime::RuntimeTimeline runtimeTimeline)
@@ -235,8 +264,8 @@ private:
             m_coreEofQueued = false;
             m_suppressMediaInfoUntilSeek = suppressMediaInfoUntilSeek;
             m_acceptsUnopenedErrors = true;
+            m_timeline.clear();
         }
-        m_timeline.clear();
     }
 
     void handleMediaInfo(const PlayerEvent& event, const MediaInfoEvent& payload)
@@ -256,8 +285,9 @@ private:
             m_lastForwardedPosition.reset();
             m_runtimeEofForwarded = false;
             m_coreEofQueued = false;
+            m_runtimeEventSource = event.metadata;
+            m_timeline.clear();
         }
-        m_timeline.clear();
 
         const auto openResult = m_runtimeControl.openRuntimeForMedia(payload.info);
         if (!openResult.ok()) {
@@ -288,12 +318,16 @@ private:
 
     void handleSeekCompleted(const PlayerEvent& event, const SeekCompletedEvent& payload)
     {
-        const auto seekState = takePendingSeekState(payload);
+        const auto seekState = acceptPendingSeek(event.metadata, payload);
         if (!seekState.has_value())
             return;
 
-        m_timeline.acceptCoreTimeline(event.metadata, seekState->timeline);
         m_runtimeControl.completeSeek(seekState->timeline);
+        {
+            std::lock_guard lock(m_mutex);
+            if (m_acceptanceEpoch != seekState->acceptanceEpoch)
+                return;
+        }
         if (seekState->kind == PendingSeekKind::RateChange) {
             forward({
                 .metadata = event.metadata,
@@ -396,6 +430,7 @@ private:
     }
 
     struct PendingSeekState {
+        std::uint64_t acceptanceEpoch = 0;
         runtime::RuntimeTimeline timeline {};
         std::chrono::milliseconds targetPosition { 0 };
         PendingSeekKind kind = PendingSeekKind::Seek;
@@ -403,7 +438,8 @@ private:
     };
 
     [[nodiscard("empty means the seek completion does not match an active runtime seek")]]
-    std::optional<PendingSeekState> takePendingSeekState(
+    std::optional<PendingSeekState> acceptPendingSeek(
+        EventMetadata metadata,
         const SeekCompletedEvent& completed)
     {
         std::lock_guard lock(m_mutex);
@@ -419,6 +455,7 @@ private:
         }
 
         PendingSeekState state {
+            .acceptanceEpoch = m_acceptanceEpoch,
             .timeline = *m_pendingSeekTimeline,
             .targetPosition = m_pendingSeekTargetPosition.value_or(completed.position),
             .kind = m_pendingSeekKind,
@@ -434,6 +471,9 @@ private:
         m_runtimeEofForwarded = false;
         m_coreEofQueued = false;
         m_suppressMediaInfoUntilSeek = false;
+        // Commit while request validation and the epoch snapshot are still protected.
+        m_runtimeEventSource = metadata;
+        m_timeline.acceptCoreTimeline(metadata, state.timeline);
         return state;
     }
 
@@ -441,6 +481,7 @@ private:
     SessionTimeline& m_timeline;
     ISessionEvents* m_events = nullptr;
     mutable std::mutex m_mutex;
+    std::optional<EventMetadata> m_runtimeEventSource;
     std::optional<runtime::RuntimeTimeline> m_pendingSeekTimeline;
     std::optional<std::chrono::milliseconds> m_pendingSeekTargetPosition;
     PendingSeekKind m_pendingSeekKind = PendingSeekKind::Seek;

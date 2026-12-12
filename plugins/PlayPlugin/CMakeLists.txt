@@ -21,6 +21,7 @@
 #   ├─ PlayerEngine.cpp       播放引擎（QML_ELEMENT）
 #   ├─ PlaylistModel.cpp      播放列表模型（QML_ELEMENT）
 #   ├─ PlaybackContext.cpp    模块上下文单例（QML_SINGLETON）
+#   ├─ PlayPluginSession.cpp  跨页面播放会话（QML_ELEMENT QML_UNCREATABLE）
 #   ├─ MediaInfo.h            媒体信息（QML_ELEMENT QML_UNCREATABLE）
 #   └─ qml/*                  所有 QML 文件（嵌入 qrc，qt_add_qml_module 自动处理）
 # ============================================================
@@ -69,6 +70,7 @@ qt_add_qml_module(PlayPlugin
     # C++ 源文件（含 QML_ELEMENT / QML_SINGLETON 标注的类）
     SOURCES
         src/playback/PlaybackContext.h  src/playback/PlaybackContext.cpp
+        src/playback/PlayPluginSession.h src/playback/PlayPluginSession.cpp
         src/playback/PlaybackCompletionTracker.h src/playback/PlaybackCompletionTracker.cpp
         src/playback/PlaybackSeek.h src/playback/PlaybackSeek.cpp
         src/playback/SdkPlaybackAdapter.h src/playback/SdkPlaybackAdapter.cpp

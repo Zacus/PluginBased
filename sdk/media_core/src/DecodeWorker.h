@@ -142,7 +142,7 @@ private:
     void handleCommand(Command command, WorkerStopToken stopToken);
     void handleOpen(const std::filesystem::path& path);
     void decodeUntilBlocked(WorkerStopToken stopToken);
-    void decodeSeekPreroll(WorkerStopToken stopToken);
+    void decodeSeekPreroll(WorkerStopToken stopToken, bool finishPlayingSeek = false);
     bool handleSeek(std::chrono::milliseconds position,
                     bool wasPlaying,
                     SeekRequestId requestId);

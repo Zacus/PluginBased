@@ -6,6 +6,8 @@
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
+#include <future>
 #include <memory>
 #include <string>
 #include <utility>
@@ -211,6 +213,7 @@ public:
     int seekCount = 0;
     std::filesystem::path lastOpenedPath;
     std::chrono::milliseconds lastSeekPosition { 0 };
+    media_sdk::SeekPlaybackMode lastSeekMode = media_sdk::SeekPlaybackMode::ResumePlayback;
     media_sdk::SeekRequestId lastSeekRequestId = 0;
 
 private:
@@ -234,10 +237,14 @@ public:
         media_sdk::runtime::RuntimeVideoFrame frame) override;
     void enqueueEndOfStream(media_sdk::runtime::SessionId,
                             media_sdk::runtime::Generation) override {}
-    void pause() override {}
-    void resume() override {}
+    void pause() override { paused = true; }
+    void resume() override
+    {
+        ++resumeCount;
+        paused = false;
+    }
     void setAudioControls(media_sdk::runtime::RuntimeAudioControls) override {}
-    void seek(std::chrono::microseconds) override {}
+    void seek(std::chrono::microseconds) override { ++currentTimeline.generation; }
     media_sdk::Result<void> setPlaybackRate(
         double playbackRate,
         std::chrono::microseconds) override
@@ -276,6 +283,8 @@ public:
     int videoPushCount = 0;
     int completeSeekCount = 0;
     int presenterFailureCount = 0;
+    int resumeCount = 0;
+    bool paused = false;
     media_sdk::runtime::PresentStatus lastPresenterFailure =
         media_sdk::runtime::PresentStatus::Presented;
     media_sdk::runtime::RuntimeTimeline currentTimeline = runtimeTimeline(100, 1);
@@ -289,6 +298,8 @@ struct TestContext {
     std::vector<std::shared_ptr<FakeCorePlayer>> cores;
     std::vector<media_sdk::PlayerConfig> coreConfigs;
     std::shared_ptr<FakeRuntimePlayer> runtime;
+    std::function<void()> onCreateFallback;
+    std::function<void()> onOpenFallback;
     bool failNextCoreSeek = false;
 };
 
@@ -296,6 +307,8 @@ media_sdk::Result<void> FakeCorePlayer::open(const std::filesystem::path& path)
 {
     ++openCount;
     lastOpenedPath = path;
+    if (m_index == 1 && m_context.onOpenFallback)
+        m_context.onOpenFallback();
     return success();
 }
 
@@ -315,11 +328,12 @@ void FakeCorePlayer::stop()
 }
 
 media_sdk::Result<void> FakeCorePlayer::seek(std::chrono::milliseconds position,
-                                             media_sdk::SeekPlaybackMode,
+                                             media_sdk::SeekPlaybackMode mode,
                                              media_sdk::SeekRequestId requestId)
 {
     ++seekCount;
     lastSeekPosition = position;
+    lastSeekMode = mode;
     lastSeekRequestId = requestId;
     if (m_context.failNextCoreSeek && m_index == 1)
         return seekFailure();
@@ -390,6 +404,8 @@ media_sdk::session::detail::PlaybackSessionFactories factoriesFor(TestContext& c
                 const auto index = static_cast<int>(context.cores.size());
                 auto core = std::make_shared<FakeCorePlayer>(context, events, frames, index);
                 context.cores.push_back(core);
+                if (index == 1 && context.onCreateFallback)
+                    context.onCreateFallback();
                 return core;
             },
         .createRuntime =
@@ -529,7 +545,9 @@ void fallbackSeekFailureEmitsErrorEvent()
     assert(error->error.code == media_sdk::MediaErrorCode::SeekFailed);
 }
 
-void fallbackWhilePausedRestoresPausedCoreState()
+enum class PauseTiming { BeforeFallback, DuringOpen, AfterSeek };
+
+void fallbackWhilePausedRestoresPausedCoreState(PauseTiming timing)
 {
     TestContext context;
     RecordingSessionEvents events;
@@ -537,13 +555,125 @@ void fallbackWhilePausedRestoresPausedCoreState()
     openNativeSession(context, *session, coreTimeline(10, 3));
 
     session->play();
+    if (timing == PauseTiming::BeforeFallback)
+        session->pause();
+    if (timing == PauseTiming::DuringOpen)
+        context.onOpenFallback = [&] { session->pause(); };
+    context.runtime->triggerFallbackAfterRuntimeGenerationAdvance(1500ms);
+    const bool playingAtSeek = timing == PauseTiming::AfterSeek;
+    if (playingAtSeek)
+        session->pause();
+    assert(context.cores.size() == 2);
+    const auto& fallback = context.cores[1];
+    // Paused video preroll waits for a preview even if audio packets arrive first.
+    assert(fallback->seekCount == 1);
+    assert(fallback->lastSeekMode == (playingAtSeek ? media_sdk::SeekPlaybackMode::ResumePlayback
+                                                  : media_sdk::SeekPlaybackMode::PreservePlaybackState));
+    assert(fallback->playCount == (playingAtSeek ? 1 : 0));
+    assert(fallback->pauseCount == (playingAtSeek ? 1 : 0));
+    const int resumes = context.runtime->resumeCount;
+    fallback->emitSeekCompleted(coreTimeline(11, 1), 1500ms);
+
+    assert(fallback->pushVideo({ .sessionId = 11, .generation = 1 }).status
+           == media_sdk::DecodeFramePushStatus::Accepted);
+    assert(context.runtime->videoPushCount == 1);
+    assert(context.runtime->completeSeekCount == 1);
+    assert(context.runtime->paused);
+    assert(context.runtime->resumeCount == resumes);
+    assert(events.nativeRenderingFailedCount == 1);
+
+    session->play();
+    assert(context.runtime->resumeCount == resumes + 1);
+    assert(!context.runtime->paused);
+    assert(fallback->playCount == (playingAtSeek ? 2 : 1));
+}
+
+void fallbackSupersedesPendingCommand(bool rateChange)
+{
+    TestContext context;
+    RecordingSessionEvents events;
+    auto session = makeSession(context, events);
+    openNativeSession(context, *session, coreTimeline(10, 3));
     session->pause();
-    context.runtime->triggerFallback(1500ms);
+    context.runtime->clockPosition = 1500ms;
+    if (rateChange)
+        assert(session->setPlaybackRate(1.5).ok());
+    else
+        assert(session->seek(1500ms).ok());
+    events.events.clear();
+
+    context.runtime->events->onFallbackToCpuRequested({
+        .sessionId = 100,
+        .generation = 1,
+        .resumePosition = 1500ms,
+    });
+    assert(context.cores.size() == 1);
+    assert(events.nativeRenderingFailedCount == 0);
+
+    context.runtime->triggerFallbackAfterRuntimeGenerationAdvance(1500ms);
+    assert(context.cores.size() == 2);
+    assert(events.nativeRenderingFailedCount == 1);
+    assert(context.cores[1]->lastSeekRequestId != context.cores[0]->lastSeekRequestId);
+    context.cores[0]->emitSeekCompleted(coreTimeline(10, 4), 1500ms);
+    assert(events.events.empty());
+    assert(context.runtime->completeSeekCount == 0);
+
+    context.cores[1]->emitSeekCompleted(coreTimeline(11, 1), 1500ms);
+    assert(events.events.size() == 1);
+    assert(context.runtime->completeSeekCount == 1);
+    assert(context.runtime->paused && context.runtime->resumeCount == 0);
+    assert(context.cores[1]->pushVideo({ .sessionId = 11, .generation = 1 }).status
+           == media_sdk::DecodeFramePushStatus::Accepted);
+    assert(context.runtime->lastVideo.generation == 3);
+}
+
+enum class SupersedingCommand { StopDuringFactory, SeekDuringFactory, SeekDuringOpen };
+
+void supersededFallbackCannotReplaceCore(SupersedingCommand command)
+{
+    TestContext context;
+    RecordingSessionEvents events;
+    auto session = makeSession(context, events);
+    openNativeSession(context, *session, coreTimeline(10, 3));
+    events.events.clear();
+
+    std::promise<void> entered;
+    std::promise<void> release;
+    auto released = release.get_future();
+    const bool stop = command == SupersedingCommand::StopDuringFactory;
+    const bool duringOpen = command == SupersedingCommand::SeekDuringOpen;
+    auto& barrier = duringOpen ? context.onOpenFallback : context.onCreateFallback;
+    barrier = [&] {
+        entered.set_value();
+        assert(released.wait_for(2s) == std::future_status::ready);
+    };
+    auto worker = std::async(std::launch::async, [&] {
+        context.runtime->triggerFallbackAfterRuntimeGenerationAdvance(1500ms);
+    });
+    assert(entered.get_future().wait_for(1s) == std::future_status::ready);
+    if (stop)
+        session->stop();
+    else
+        assert(session->seek(2000ms).ok());
+    release.set_value();
+    worker.get();
 
     assert(context.cores.size() == 2);
-    assert(context.cores[1]->playCount == 1);
-    assert(context.cores[1]->pauseCount == 1);
-    assert(events.nativeRenderingFailedCount == 1);
+    assert(context.cores[1]->openCount == (duringOpen ? 1 : 0));
+    assert(context.cores[1]->playCount == 0);
+    assert(events.nativeRenderingFailedCount == 0);
+    assert(events.events.empty());
+    if (stop) {
+        assert(context.cores[0]->stopCount == 1);
+        assert(!session->seek(2500ms).ok());
+    } else {
+        assert(context.cores[0]->stopCount == 0);
+        context.cores[0]->emitSeekCompleted(coreTimeline(10, 4), 2000ms);
+        assert(events.events.size() == 1);
+        assert(context.cores[0]->pushVideo({ .sessionId = 10, .generation = 4 }).status
+               == media_sdk::DecodeFramePushStatus::Accepted);
+        assert(context.runtime->lastVideo.generation == 3);
+    }
 }
 
 void fallbackWithNextRuntimeGenerationStillReopensCpuCore()
@@ -579,10 +709,17 @@ void fallbackWithNextRuntimeGenerationStillReopensCpuCore()
 
 int main()
 {
+    supersededFallbackCannotReplaceCore(SupersedingCommand::StopDuringFactory);
+    supersededFallbackCannotReplaceCore(SupersedingCommand::SeekDuringFactory);
+    supersededFallbackCannotReplaceCore(SupersedingCommand::SeekDuringOpen);
     nativeFallbackReopensCoreWithCpuFramesAndSeeksToResumePosition();
     externalNativeFailureUsesRuntimeFallbackState();
     repeatedFallbackForSameGenerationIsIgnored();
     fallbackSeekFailureEmitsErrorEvent();
-    fallbackWhilePausedRestoresPausedCoreState();
+    fallbackWhilePausedRestoresPausedCoreState(PauseTiming::BeforeFallback);
+    fallbackWhilePausedRestoresPausedCoreState(PauseTiming::DuringOpen);
+    fallbackWhilePausedRestoresPausedCoreState(PauseTiming::AfterSeek);
+    fallbackSupersedesPendingCommand(true);
+    fallbackSupersedesPendingCommand(false);
     fallbackWithNextRuntimeGenerationStillReopensCpuCore();
 }

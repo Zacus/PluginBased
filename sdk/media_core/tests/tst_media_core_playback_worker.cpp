@@ -843,6 +843,53 @@ void testBurstSeekCoalescesQueuedRequestsBeforeDecodeResumes()
     std::filesystem::remove(samplePath);
 }
 
+void testPauseDuringPlayingSeekCompletesWithoutPlay(const std::filesystem::path& samplePath,
+                                                    bool blockVideo)
+{
+    RecordingSink sink;
+    RecordingFrameSink frames;
+    media_sdk::Player player({}, sink, frames);
+
+    assert(player.open(samplePath).ok());
+    assert(sink.waitFor(hasMediaInfo));
+    if (blockVideo)
+        frames.blockVideoFrames();
+    else
+        frames.blockAudioFrames();
+    player.play();
+    assert(blockVideo ? frames.waitForBlockedVideoFrame() : frames.waitForBlockedAudioFrame());
+    const int before = frames.audioFrames() + frames.videoFrames();
+
+    // Queue the seek and subsequent pause together, before the worker can preroll.
+    const auto target = blockVideo ? 0ms : 100ms;
+    assert(player.seek(target, media_sdk::SeekPlaybackMode::ResumePlayback, 42).ok());
+    player.pause();
+    player.pause();
+    if (blockVideo)
+        frames.releaseVideoFrames();
+    else
+        frames.releaseAudioFrames();
+    assert(sink.waitFor([](const auto& event) {
+        return event.metadata.generation == 1 && hasState(event, media_sdk::PlayerState::Paused);
+    }));
+    assert(sink.waitFor([target](const auto& event) {
+        const auto* completion = std::get_if<media_sdk::SeekCompletedEvent>(&event.payload);
+        return completion && completion->requestId == 42 && completion->requestedPosition == target;
+    }));
+    player.stop();
+    assert(sink.waitFor([](const auto& event) {
+        return hasState(event, media_sdk::PlayerState::Stopped);
+    }));
+    // Exactly the frame we unblocked and one target frame, with no background decode.
+    assert(frames.audioFrames() + frames.videoFrames() == before + 2);
+    const auto events = sink.snapshot();
+    assert(std::ranges::none_of(events, hasEof));
+    assert(std::ranges::none_of(events, [](const auto& event) {
+        return event.metadata.generation == 1 && hasState(event, media_sdk::PlayerState::Playing);
+    }));
+    std::filesystem::remove(samplePath);
+}
+
 void testStopEmitsStoppedState()
 {
     const auto samplePath = writeTinyWav();
@@ -929,6 +976,9 @@ int main()
     testPausedVideoSeekPrerollSkipsAudioBackpressure();
     testPlayingSeekDiscardLimitKeepsFilteringUntilTargetAudio();
     testBurstSeekCoalescesQueuedRequestsBeforeDecodeResumes();
+    testPauseDuringPlayingSeekCompletesWithoutPlay(writeTinyWav(), false);
+    testPauseDuringPlayingSeekCompletesWithoutPlay(writeLongGopVideoSample(), true);
+    testPauseDuringPlayingSeekCompletesWithoutPlay(writeAudioFirstVideoSample(), true);
     testStopEmitsStoppedState();
     testDecodeWorkerPublishesPerformanceReportsWithoutPerFramePoolMetadata();
     testCancelledFramePushDuringStopDoesNotEmitDecodeError();

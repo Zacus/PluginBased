@@ -39,6 +39,7 @@ class PlayerEngine : public QObject
     Q_PROPERTY(double     playbackRate  READ playbackRate WRITE setPlaybackRate NOTIFY playbackRateChanged)
     Q_PROPERTY(bool       playbackRateChangePending READ playbackRateChangePending
                    NOTIFY playbackRateChangePendingChanged)
+    Q_PROPERTY(bool       canChangeRate READ canChangeRate NOTIFY canChangeRateChanged)
     Q_PROPERTY(bool       canSeekForward READ canSeekForward NOTIFY canSeekForwardChanged)
     Q_PROPERTY(MediaInfo* currentMedia  READ currentMedia     NOTIFY currentMediaChanged)
     Q_PROPERTY(QString    errorString   READ errorString      NOTIFY errorOccurred)
@@ -48,6 +49,7 @@ public:
     Q_ENUM(PlaybackState)
 
     explicit PlayerEngine(QObject* parent = nullptr);
+    PlayerEngine(std::unique_ptr<PlaybackPipeline> pipeline, QObject* parent);
     ~PlayerEngine() override;
 
     PlaybackState playbackState()    const { return m_state; }
@@ -58,6 +60,7 @@ public:
     bool          muted()            const { return m_muted; }
     double        playbackRate()      const { return m_playbackRate; }
     bool          playbackRateChangePending() const { return m_playbackRateChangePending; }
+    bool          canChangeRate() const;
     bool          canSeekForward() const { return m_canSeekForward; }
     MediaInfo*    currentMedia()     const { return m_mediaInfo; }
     QString       errorString()      const { return m_errorString; }
@@ -65,6 +68,13 @@ public:
     void setVolume(float v);
     void setMuted(bool m);
     void setPlaybackRate(double playbackRate);
+
+    bool attachSurface(FFmpegSurface* surface);
+    bool detachSurface(FFmpegSurface* surface);
+    FFmpegSurface* surface() const;
+    bool hasOpenSession() const;
+    bool canResumeAfterNavigation() const;
+    void beginClose();
 
     /** QML 侧把 FFmpegSurface 对象传入，Engine 连接管线输出到 surface */
     Q_INVOKABLE void setSurface(FFmpegSurface* surface);
@@ -79,6 +89,8 @@ public slots:
     Q_INVOKABLE void togglePlayPause();
 
 signals:
+    void surfaceLost();
+    void canChangeRateChanged();
     void playbackStateChanged(int state);
     void positionChanged(qint64 posMs);
     void durationChanged(qint64 durMs);
@@ -97,7 +109,7 @@ private slots:
                           double fps, int sampleRate, int channels,
                           quint64 channelLayoutMask, int sampleFmt,
                           const QString& format);
-    void onDecoderError(const QString& msg);
+    void onDecoderError(const QString& msg, bool fatal);
     void onEndOfFile();
     void onDecoderPosition(qint64 posMs);
     void onDecoderSeekCompleted(int generation, int serial);
@@ -115,11 +127,15 @@ private:
     bool updateCanSeekForward();
     void refreshCanSeekForward();
     void setError(const QString& msg);
-    void stopAllComponents();
+    void resetMedia();
     void maybeFinishMedia();
     void finishMedia();
 
     std::unique_ptr<PlaybackPipeline> m_pipeline;
+
+    // 直接连接的通知可以同步打开另一媒体或关闭插件。
+    quint64 m_operation = 0;
+    bool m_closing = false;
 
     // ── 播放状态 ─────────────────────────────────────────────────────────────
     MediaInfo*    m_mediaInfo  = nullptr;

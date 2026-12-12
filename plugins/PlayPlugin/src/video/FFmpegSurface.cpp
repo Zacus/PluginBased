@@ -5,7 +5,9 @@
 #include <QQuickWindow>
 #include <QSGRendererInterface>
 #include <QMutexLocker>
+#include <QThread>
 #include <cstdlib>
+#include <utility>
 
 namespace {
 
@@ -43,9 +45,6 @@ FFmpegSurface::FFmpegSurface(QQuickItem* parent)
 {
     setFlag(ItemHasContents, true);
 }
-
-// FFmpegSurface::~FFmpegSurface() = default;
-// m_pendingFrame 是 shared_ptr，析构时自动减引用计数
 
 void FFmpegSurface::setAspectRatioMode(Qt::AspectRatioMode mode)
 {
@@ -85,16 +84,28 @@ void FFmpegSurface::resetDiagnostics()
     m_cpuMemcpy.store(0, std::memory_order_relaxed);
 }
 
-// 可从任意线程调用（SDK presenter 可能跨线程发出）
 void FFmpegSurface::onFrameReady(const VideoFrameDataPtr& frame)
 {
+    submitFrame(frame, 0, 0);
+}
+
+void FFmpegSurface::submitFrame(const VideoFrameDataPtr& frame, quint64 bindingId, quint64 contentId)
+{
+    Submission submission { frame, bindingId, contentId };
     {
         QMutexLocker lock(&m_mutex);
-        m_pendingFrame = frame;   // shared_ptr 赋值，旧帧引用计数 -1，线程安全
-        m_dirty        = true;
+        std::swap(m_pendingFrame, submission);
+        m_clearPending = false;
     }
-    // update() 必须在 GUI 线程执行；QueuedConnection 保证正确派发
-    QMetaObject::invokeMethod(this, "update", Qt::QueuedConnection);
+    requestUpdate();
+}
+
+void FFmpegSurface::requestUpdate()
+{
+    if (QThread::currentThread() == thread())
+        update();
+    else
+        QMetaObject::invokeMethod(this, "update", Qt::QueuedConnection);
 }
 
 QSGNode* FFmpegSurface::updatePaintNode(QSGNode*         old_node,
@@ -104,16 +115,13 @@ QSGNode* FFmpegSurface::updatePaintNode(QSGNode*         old_node,
 
     bool clearPending = false;
     // ── 取出待上屏的帧（move 转移所有权，避免引用计数抖动）────────────────
-    VideoFrameDataPtr frame;
+    Submission submission;
     {
         QMutexLocker lock(&m_mutex);
-        clearPending   = m_clearPending;
-        m_clearPending = false;
-        if (m_dirty) {
-            frame   = std::move(m_pendingFrame);
-            m_dirty = false;
-        }
+        clearPending = std::exchange(m_clearPending, false);
+        std::swap(m_pendingFrame, submission);
     }
+    const auto& frame = submission.frame;
 
     // 清屏：不删节点，只填黑，GPU 纹理安全
     if (clearPending && node) {
@@ -147,6 +155,7 @@ QSGNode* FFmpegSurface::updatePaintNode(QSGNode*         old_node,
                          "disabling native rendering for future frames.");
                 ++m_nativeRenderingFailureLogs;
             }
+            emit nativeFrameFailed(submission.bindingId, submission.contentId);
             emit nativeRenderingFailed();
         } else if (accepted && nativeFrame) {
             m_nativeTextureCreated.fetch_add(1, std::memory_order_relaxed);
@@ -162,11 +171,11 @@ QSGNode* FFmpegSurface::updatePaintNode(QSGNode*         old_node,
 
 void FFmpegSurface::clear()
 {
+    Submission retired;
     {
         QMutexLocker lock(&m_mutex);
-        m_pendingFrame.reset();
-        m_dirty = false;
-        m_clearPending = true; // 标记正在清除，updatePaintNode 里可选地处理（如显示纯黑）
+        std::swap(m_pendingFrame, retired);
+        m_clearPending = true;
     }
-    QMetaObject::invokeMethod(this, "update", Qt::QueuedConnection);
+    requestUpdate();
 }

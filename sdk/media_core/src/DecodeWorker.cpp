@@ -273,9 +273,16 @@ void DecodeWorker::handleCommand(Command command, WorkerStopToken stopToken)
         }
         break;
     case CommandType::Pause:
+    {
+        const bool finishSeek = m_playing && m_seekGate && !m_seekGate->completionSent();
         m_playing = false;
         emitState(PlayerState::Paused);
+        // A pause can arrive between starting a seek (including a rate change)
+        // and its first target frame. Finish that request without resuming playback.
+        if (finishSeek)
+            decodeSeekPreroll(stopToken, true);
         break;
+    }
     case CommandType::Stop:
         closeMedia();
         emitState(PlayerState::Stopped);
@@ -346,7 +353,7 @@ void DecodeWorker::decodeUntilBlocked(WorkerStopToken stopToken)
                 return;
         }
 
-        const int ret = av_read_frame(m_media.formatContext.get(), packet.get());
+        const int ret = m_media.readPacket(packet.get());
         if (ret == AVERROR_EOF)
         {
             flushDecoders();
@@ -400,13 +407,15 @@ void DecodeWorker::decodeUntilBlocked(WorkerStopToken stopToken)
     }
 }
 
-void DecodeWorker::decodeSeekPreroll(WorkerStopToken stopToken)
+void DecodeWorker::decodeSeekPreroll(WorkerStopToken stopToken, bool finishPlayingSeek)
 {
     if (!m_hasMedia)
         return;
 
     const bool targetVideo = m_media.videoStreamIndex >= 0 && m_media.videoCodecContext;
-    const bool targetAudio = !targetVideo && m_media.audioStreamIndex >= 0 && m_media.audioCodecContext;
+    // Playing seeks accept either stream. A seek started while paused prefers a video preview.
+    const bool targetAudio = (!targetVideo || finishPlayingSeek)
+        && m_media.audioStreamIndex >= 0 && m_media.audioCodecContext;
     if (!targetVideo && !targetAudio)
     {
         emitPendingSeekFallbackCompletion();
@@ -418,14 +427,21 @@ void DecodeWorker::decodeSeekPreroll(WorkerStopToken stopToken)
 
     while (!stopToken.stop_requested() && m_hasMedia && !m_playing && !delivered)
     {
+        // A paused runtime can cancel the first video push after accepting completion.
+        if (finishPlayingSeek && (!m_seekGate || m_seekGate->completionSent()))
+            return;
+
         Command command;
         if (tryTakeCommand(command))
         {
+            const bool repeatedPause = command.type == CommandType::Pause;
             handleCommand(std::move(command), stopToken);
+            if (repeatedPause)
+                continue;
             return;
         }
 
-        const int ret = av_read_frame(m_media.formatContext.get(), packet.get());
+        const int ret = m_media.readPacket(packet.get());
         if (ret == AVERROR_EOF)
         {
             flushDecoders();
@@ -498,6 +514,7 @@ bool DecodeWorker::handleSeek(std::chrono::milliseconds position,
         return false;
     }
 
+    m_media.clearReadAhead();
     if (m_media.videoCodecContext)
         avcodec_flush_buffers(m_media.videoCodecContext.get());
     if (m_media.audioCodecContext)

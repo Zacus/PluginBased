@@ -125,6 +125,17 @@
     </message>
 </context>
 <context>
+    <name>PlaybackPipeline</name>
+    <message>
+        <source>No video surface is attached</source>
+        <translation>视频输出尚未就绪</translation>
+    </message>
+    <message>
+        <source>No playback backend is available</source>
+        <translation>没有可用的播放后端</translation>
+    </message>
+</context>
+<context>
     <name>PlayerEngine</name>
     <message>
         <source>Playback rate must be between 0.5x and 2.0x</source>

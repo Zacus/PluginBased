@@ -6,7 +6,6 @@
 #include "playback/SdkPlaybackAdapter.h"
 
 #include <QObject>
-#include <QPointer>
 #include <QUrl>
 #include <memory>
 
@@ -31,18 +30,17 @@ class PlaybackPipeline : public QObject
 
 public:
     explicit PlaybackPipeline(QObject* parent = nullptr);
+    PlaybackPipeline(SdkPlaybackSessionFactory factory, QObject* parent);
     ~PlaybackPipeline() override;
 
-    void setSurface(FFmpegSurface* surface);
+    bool attachSurface(FFmpegSurface* surface);
+    bool detachSurface(FFmpegSurface* surface);
+    FFmpegSurface* surface() const;
     void clearSurface();
+    void beginClose();
+    bool hasOpenSession() const;
 
-    void openFile(const QUrl& url);
-    void startRenderersForMedia(bool hasAudio,
-                                bool hasVideo,
-                                int sampleRate,
-                                int channels,
-                                quint64 channelLayoutMask,
-                                int sampleFmt);
+    bool openFile(const QUrl& url);
     void setPaused(bool paused);
     void setVolume(float volume);
     void setMuted(bool muted);
@@ -51,12 +49,13 @@ public:
     void seek(qint64 positionMs, int generation, bool resumeAfterSeek = false);
 
 signals:
+    void surfaceLost();
     void mediaInfoReady(qint64 durationMs, int width, int height,
                         double fps, int sampleRate, int channels,
                         quint64 channelLayoutMask,
                         int sampleFmt,
                         const QString& format);
-    void errorOccurred(const QString& message);
+    void errorOccurred(const QString& message, bool fatal = true);
     void endOfFile();
     void decoderPositionChanged(qint64 posMs);
     void audioPositionChanged(qint64 posMs);
@@ -86,7 +85,9 @@ private:
     std::unique_ptr<QtRhiVideoPresenter> m_sdkVideoPresenter;
     std::unique_ptr<SdkPlaybackAdapter> m_sdkAdapter;
 
-    QPointer<FFmpegSurface> m_surface;
+    SdkPlaybackSessionFactory m_factory;
+    float m_volume = 1.0f;
+    bool m_muted = false;
     bool m_nativeVideoRenderingEnabled = false;
     double m_playbackRate = 1.0;
 };

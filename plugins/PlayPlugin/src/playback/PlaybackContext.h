@@ -1,46 +1,34 @@
 #pragma once
 
 #include <QObject>
+#include <QPointer>
 #include <QQmlEngine>
-#include "IAppPlugin.h"
 
-// 前向声明，避免循环依赖
-class PlayerEngine;
+class PlayPluginSession;
+Q_MOC_INCLUDE("playback/PlayPluginSession.h")
 
-/**
- * @brief PlaybackContext —— PlayPlugin 模块内部的播放上下文单例
- *
- * 职责：
- *   1. 持有 PlayerEngine* 弱引用，供 PlayPlugin 生命周期处理使用
- */
+// QML borrows a session published by the plugin. The context owns no player.
 class PlaybackContext : public QObject
 {
     Q_OBJECT
     QML_ELEMENT
     QML_SINGLETON
+    Q_PROPERTY(PlayPluginSession* session READ session NOTIFY sessionChanged)
 
 public:
-    static PlaybackContext* create(QQmlEngine*, QJSEngine*)
-    {
-        auto& ctx = instance();
-        QQmlEngine::setObjectOwnership(&ctx, QQmlEngine::CppOwnership);
-        return &ctx;
-    }
+    static PlaybackContext* create(QQmlEngine*, QJSEngine*);
+    static PlaybackContext& instance();
 
-    static PlaybackContext& instance()
-    {
-        static PlaybackContext s;
-        return s;
-    }
+    PlayPluginSession* session() const;
+    bool install(PlayPluginSession* session);
+    void clear(PlayPluginSession* session);
 
-    // ── PlayerEngine 注册（由 PlayerEngine 构造/析构时调用）──────────────
-    // 使用裸指针+手动注册，避免头文件循环依赖
-    void registerEngine(PlayerEngine* engine)   { m_engine = engine; }
-    void unregisterEngine(PlayerEngine* engine) { if (m_engine == engine) m_engine = nullptr; }
-    PlayerEngine* engine() const                { return m_engine; }
+signals:
+    void sessionChanged();
 
 private:
-    explicit PlaybackContext(QObject* parent = nullptr) : QObject(parent) {}
+    PlaybackContext() = default;
 
-    PlayerEngine* m_engine = nullptr;
+    QPointer<PlayPluginSession> m_session;
+    bool m_clearing = false;
 };

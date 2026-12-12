@@ -1,20 +1,29 @@
 #include "playback/PlayerEngine.h"
 #include "Logger.h"
-#include "playback/PlaybackContext.h"
 #include "playback/PlaybackPipeline.h"
 #include "playback/PlaybackSeek.h"
 #include "media_sdk/runtime/PlaybackRate.h"
 
 #include <QFileInfo>
+#include <QPointer>
 
 #include <algorithm>
+#include <utility>
+
 // ─────────────────────────────────────────────────────────────────────────────
 // 构造 / 析构
 // ─────────────────────────────────────────────────────────────────────────────
-PlayerEngine::PlayerEngine(QObject* parent) : QObject(parent)
+PlayerEngine::PlayerEngine(QObject* parent)
+    : PlayerEngine(std::make_unique<PlaybackPipeline>(), parent)
 {
-    m_pipeline = std::make_unique<PlaybackPipeline>(this);
+}
 
+PlayerEngine::PlayerEngine(std::unique_ptr<PlaybackPipeline> pipeline, QObject* parent)
+    : QObject(parent)
+    , m_pipeline(std::move(pipeline))
+{
+    connect(m_pipeline.get(), &PlaybackPipeline::surfaceLost,
+            this, &PlayerEngine::surfaceLost);
     connect(m_pipeline.get(), &PlaybackPipeline::mediaInfoReady,
             this, &PlayerEngine::onMediaInfoReady);
     connect(m_pipeline.get(), &PlaybackPipeline::errorOccurred,
@@ -37,13 +46,12 @@ PlayerEngine::PlayerEngine(QObject* parent) : QObject(parent)
             this, &PlayerEngine::onEndOfVideo);
 
     LOG_DEBUG("PlayerEngine created");
-    PlaybackContext::instance().registerEngine(this);
 }
 
 PlayerEngine::~PlayerEngine()
 {
-    PlaybackContext::instance().unregisterEngine(this);
-    stopAllComponents();
+    beginClose();
+    m_pipeline->stopComponents();
     LOG_DEBUG("PlayerEngine destroyed");
 }
 
@@ -52,7 +60,46 @@ PlayerEngine::~PlayerEngine()
 // ─────────────────────────────────────────────────────────────────────────────
 void PlayerEngine::setSurface(FFmpegSurface* surface)
 {
-    m_pipeline->setSurface(surface);
+    if (surface)
+        attachSurface(surface);
+    else
+        detachSurface(this->surface());
+}
+
+bool PlayerEngine::attachSurface(FFmpegSurface* surface)
+{
+    return !m_closing && m_pipeline->attachSurface(surface);
+}
+
+bool PlayerEngine::detachSurface(FFmpegSurface* surface)
+{
+    return m_pipeline->detachSurface(surface);
+}
+
+FFmpegSurface* PlayerEngine::surface() const
+{
+    return m_pipeline->surface();
+}
+
+bool PlayerEngine::hasOpenSession() const
+{
+    return m_pipeline->hasOpenSession();
+}
+
+bool PlayerEngine::canResumeAfterNavigation() const
+{
+    return !m_closing && m_state == Paused && hasOpenSession() && !m_completion.isMediaFinished();
+}
+
+void PlayerEngine::beginClose()
+{
+    if (m_closing)
+        return;
+
+    m_closing = true;
+    ++m_operation;
+    m_seekState.reset();
+    m_pipeline->beginClose();
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -61,7 +108,7 @@ void PlayerEngine::setSurface(FFmpegSurface* surface)
 void PlayerEngine::setVolume(float v)
 {
     v = qBound(0.0f, v, 1.0f);
-    if (qFuzzyCompare(m_volume, v))
+    if (m_closing || qFuzzyCompare(m_volume, v))
         return;
     m_volume = v;
     m_pipeline->setVolume(v);
@@ -70,21 +117,31 @@ void PlayerEngine::setVolume(float v)
 
 void PlayerEngine::setMuted(bool m)
 {
-    if (m_muted == m)
+    if (m_closing || m_muted == m)
         return;
     m_muted = m;
     m_pipeline->setMuted(m);
     emit mutedChanged(m_muted);
 }
 
+bool PlayerEngine::canChangeRate() const
+{
+    return !m_closing && m_mediaInfo && m_seekState.acceptsPositionUpdate()
+        && !m_playbackRateChangePending;
+}
+
 void PlayerEngine::setPlaybackRate(double playbackRate)
 {
+    if (m_closing)
+        return;
+    const auto operation = m_operation;
     if (!media_sdk::runtime::isPlaybackRateSupported(playbackRate)) {
         emit playbackRateChanged(m_playbackRate);
-        setError(tr("Playback rate must be between 0.5x and 2.0x"));
+        if (operation == m_operation)
+            setError(tr("Playback rate must be between 0.5x and 2.0x"));
         return;
     }
-    if (m_playbackRateChangePending) {
+    if (m_playbackRateChangePending || (hasOpenSession() && !canChangeRate())) {
         emit playbackRateChanged(m_playbackRate);
         return;
     }
@@ -92,7 +149,8 @@ void PlayerEngine::setPlaybackRate(double playbackRate)
         return;
 
     setPlaybackRateChangePending(true);
-    m_pipeline->setPlaybackRate(playbackRate);
+    if (operation == m_operation)
+        m_pipeline->setPlaybackRate(playbackRate);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -100,71 +158,100 @@ void PlayerEngine::setPlaybackRate(double playbackRate)
 // ─────────────────────────────────────────────────────────────────────────────
 void PlayerEngine::open(const QUrl& url)
 {
+    if (m_closing)
+        return;
     LOG_INFO("PlayerEngine: open({})", url.toString().toStdString());
-    stop();
-
-    m_pipeline->clearSurface();
+    const QPointer<PlayerEngine> self(this);
+    const auto operation = ++m_operation;
+    resetMedia();
+    if (!self || operation != m_operation)
+        return;
 
     m_currentUrl = url;
+    m_errorString.clear();
     m_completion.resetForOpen();
-    m_seekState.reset();
-    refreshCanSeekForward();
-    setPlaybackRateChangePending(false);
-
-    // 通知解码器打开文件（异步，解码器线程内执行）
-    m_pipeline->openFile(url);
-
-    setState(Playing);
+    if (m_pipeline->openFile(url) && self && operation == m_operation)
+        setState(Playing);
 }
 
 void PlayerEngine::play()
 {
-    if (m_state == Playing)
+    if (m_closing || !surface() || !hasOpenSession() || m_state == Playing)
         return;
+
+    const auto operation = m_operation;
     m_pipeline->setPaused(false);
-    setState(Playing);
+    if (operation == m_operation)
+        setState(Playing);
     LOG_INFO("PlayerEngine: play");
 }
 
 void PlayerEngine::pause()
 {
-    if (m_state != Playing)
+    if (m_closing || m_state != Playing)
         return;
+
+    const auto operation = m_operation;
     m_pipeline->setPaused(true);
-    setState(Paused);
+    if (operation == m_operation)
+        setState(Paused);
     LOG_INFO("PlayerEngine: pause");
 }
 
 void PlayerEngine::stop()
 {
-    if (m_state == Stopped)
+    ++m_operation;
+    if (m_state == Stopped && !hasOpenSession() && !m_playbackRateChangePending)
         return;
 
+    resetMedia();
+}
+
+void PlayerEngine::resetMedia()
+{
+    const bool wasActive = m_state != Stopped;
+    const bool ratePending = m_playbackRateChangePending;
+    const bool rateAvailable = canChangeRate();
+    MediaInfo* const previousMediaInfo = m_mediaInfo;
+    const bool hadMedia = previousMediaInfo != nullptr;
+    m_state = Stopped;
     m_position = 0;
     m_duration = 0;
+    m_mediaInfo = nullptr;
+    m_currentUrl.clear();
     m_completion.resetForStop();
     m_seekState.reset();
-    MediaInfo* const previousMediaInfo = m_mediaInfo;
-    m_mediaInfo = nullptr;
+    const auto reset = m_seekState.resetVersion();
+    m_playbackRateChangePending = false;
     const bool canSeekForwardDidChange = updateCanSeekForward();
 
-    stopAllComponents();
+    m_pipeline->stopComponents();
     m_pipeline->clearSurface();
-    setState(Stopped);
-    setPlaybackRateChangePending(false);
     delete previousMediaInfo;
-    if (canSeekForwardDidChange)
-        emit canSeekForwardChanged(m_canSeekForward);
 
-    emit positionChanged(m_position);
-    emit durationChanged(m_duration);
-    emit currentMediaChanged(nullptr);
-    LOG_INFO("PlayerEngine: stop");
+    // 重复 stop 会取消外层 open，但仍应完成本次清空通知。
+    // 真正的媒体切换会再次 reset，使剩余通知失效。
+    const QPointer<PlayerEngine> self(this);
+    const auto current = [&] { return self && m_seekState.resetVersion() == reset; };
+    if (current() && wasActive)
+        emit playbackStateChanged(Stopped);
+    if (current() && ratePending)
+        emit playbackRateChangePendingChanged(false);
+    if (current() && canSeekForwardDidChange)
+        emit canSeekForwardChanged(m_canSeekForward);
+    if (current() && rateAvailable)
+        emit canChangeRateChanged();
+    if (current() && wasActive)
+        emit positionChanged(m_position);
+    if (current() && wasActive)
+        emit durationChanged(m_duration);
+    if (current() && hadMedia)
+        emit currentMediaChanged(nullptr);
 }
 
 void PlayerEngine::seek(qint64 positionMs)
 {
-    if (!m_mediaInfo || m_duration <= 0)
+    if (m_closing || !surface() || !m_mediaInfo || m_duration <= 0 || m_playbackRateChangePending)
         return;
 
     const qint64 targetPositionMs = std::clamp(positionMs, qint64 { 0 }, m_duration);
@@ -172,6 +259,7 @@ void PlayerEngine::seek(qint64 positionMs)
 
     const bool resumeAfterSeek = m_completion.resumeAfterFinishedSeek(m_state == Playing);
 
+    const bool rateAvailable = canChangeRate();
     const int seekGeneration = m_seekState.begin(targetPositionMs);
     if (seekGeneration == 0)
         return;
@@ -185,12 +273,16 @@ void PlayerEngine::seek(qint64 positionMs)
     // 立即更新 UI 进度条（不等音频时钟重建）
     m_position = targetPositionMs;
     refreshCanSeekForward();
+    if (rateAvailable && m_seekState.isPending(seekGeneration))
+        emit canChangeRateChanged();
+    if (m_seekState.isPending(seekGeneration))
+        emit positionChanged(m_position);
 
-    emit positionChanged(m_position);
-
-    if (resumeAfterSeek && m_seekState.resetVersion() == seekResetVersion)
-    {
-        setState(Playing);
+    if (resumeAfterSeek && m_seekState.resetVersion() == seekResetVersion) {
+        if (surface())
+            setState(Playing);
+        else
+            m_pipeline->setPaused(true);
     }
 }
 
@@ -214,23 +306,18 @@ void PlayerEngine::togglePlayPause()
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// 停止所有组件
-// ─────────────────────────────────────────────────────────────────────────────
-void PlayerEngine::stopAllComponents()
-{
-    m_pipeline->stopComponents();
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
 // 来自播放管线的媒体核心信号处理
 // ─────────────────────────────────────────────────────────────────────────────
 void PlayerEngine::onMediaInfoReady(qint64 durationMs, int width, int height, double fps,
                                     int sampleRate, int channels, quint64 channelLayoutMask,
                                     int sampleFmt, const QString& format)
 {
+    const auto operation = m_operation;
     LOG_INFO("PlayerEngine: mediaInfoReady dur={}ms {}x{} @{:.1f}fps {}Hz {}ch fmt={}", durationMs,
              width, height, fps, sampleRate, channels, sampleFmt);
 
+    Q_UNUSED(channelLayoutMask);
+    Q_UNUSED(sampleFmt);
     m_duration = durationMs;
     m_completion.setStreams(sampleRate > 0 && channels > 0,
                             width > 0 && height > 0);
@@ -242,35 +329,29 @@ void PlayerEngine::onMediaInfoReady(qint64 durationMs, int width, int height, do
                                 durationMs, width, height, format, this);
     const bool canSeekForwardDidChange = updateCanSeekForward();
 
-    m_pipeline->startRenderersForMedia(m_completion.hasAudio(),
-                                       m_completion.hasVideo(),
-                                       sampleRate,
-                                       channels,
-                                       channelLayoutMask,
-                                       sampleFmt);
     delete previousMediaInfo;
-    if (canSeekForwardDidChange)
+    if (operation == m_operation && canSeekForwardDidChange)
         emit canSeekForwardChanged(m_canSeekForward);
-    emit durationChanged(m_duration);
-    emit currentMediaChanged(m_mediaInfo);
+    if (operation == m_operation)
+        emit durationChanged(m_duration);
+    if (operation == m_operation)
+        emit currentMediaChanged(m_mediaInfo);
+    if (operation == m_operation)
+        emit canChangeRateChanged();
 }
 
-void PlayerEngine::onDecoderError(const QString& msg)
+void PlayerEngine::onDecoderError(const QString& msg, bool fatal)
 {
-    m_position = 0;
-    m_duration = 0;
-    m_completion.resetForStop();
-    m_seekState.reset();
-    const bool canSeekForwardDidChange = updateCanSeekForward();
-
-    stopAllComponents();
-    setState(Stopped);
-    setPlaybackRateChangePending(false);
-    if (canSeekForwardDidChange)
-        emit canSeekForwardChanged(m_canSeekForward);
+    if (m_closing)
+        return;
+    if (fatal) {
+        const QPointer<PlayerEngine> self(this);
+        const auto operation = ++m_operation;
+        resetMedia();
+        if (!self || operation != m_operation)
+            return;
+    }
     setError(msg);
-    emit positionChanged(m_position);
-    emit durationChanged(m_duration);
 }
 
 void PlayerEngine::onEndOfFile()
@@ -285,15 +366,18 @@ void PlayerEngine::onDecoderPosition(qint64 posMs)
 {
     if (!m_seekState.acceptsPositionUpdate())
         return;
+    const auto operation = m_operation;
     m_position = posMs;
     refreshCanSeekForward();
-    emit positionChanged(m_position);
+    if (operation == m_operation)
+        emit positionChanged(m_position);
 }
 
 void PlayerEngine::onDecoderSeekCompleted(int generation, int serial)
 {
     Q_UNUSED(serial);
-    (void)m_seekState.complete(generation);
+    if (m_seekState.complete(generation))
+        emit canChangeRateChanged();
 }
 
 void PlayerEngine::onPlaybackRateChanged(double playbackRate)
@@ -301,9 +385,11 @@ void PlayerEngine::onPlaybackRateChanged(double playbackRate)
     if (!media_sdk::runtime::isPlaybackRateSupported(playbackRate))
         return;
 
+    const auto operation = m_operation;
     m_playbackRate = playbackRate;
     emit playbackRateChanged(m_playbackRate);
-    setPlaybackRateChangePending(false);
+    if (operation == m_operation)
+        setPlaybackRateChangePending(false);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -311,9 +397,11 @@ void PlayerEngine::onPlaybackRateChanged(double playbackRate)
 // ─────────────────────────────────────────────────────────────────────────────
 void PlayerEngine::onAudioPosition(qint64 posMs)
 {
+    const auto operation = m_operation;
     m_position = posMs;
     refreshCanSeekForward();
-    emit positionChanged(m_position);
+    if (operation == m_operation)
+        emit positionChanged(m_position);
 }
 
 void PlayerEngine::onEndOfAudio()
@@ -331,9 +419,11 @@ void PlayerEngine::onVideoPosition(qint64 posMs)
     if (m_completion.hasAudio())
         return;
 
+    const auto operation = m_operation;
     m_position = posMs;
     refreshCanSeekForward();
-    emit positionChanged(m_position);
+    if (operation == m_operation)
+        emit positionChanged(m_position);
 }
 
 void PlayerEngine::onEndOfVideo()
@@ -358,13 +448,19 @@ void PlayerEngine::setPlaybackRateChangePending(bool pending)
 {
     if (m_playbackRateChangePending == pending)
         return;
+    const auto operation = m_operation;
     m_playbackRateChangePending = pending;
+    const bool seekChanged = updateCanSeekForward();
     emit playbackRateChangePendingChanged(pending);
+    if (operation == m_operation && seekChanged)
+        emit canSeekForwardChanged(m_canSeekForward);
+    if (operation == m_operation)
+        emit canChangeRateChanged();
 }
 
 bool PlayerEngine::updateCanSeekForward()
 {
-    const bool available = isForwardSeekAvailable(
+    const bool available = !m_playbackRateChangePending && isForwardSeekAvailable(
         m_mediaInfo != nullptr,
         m_position,
         m_duration,
@@ -405,10 +501,13 @@ void PlayerEngine::finishMedia()
     if (!m_completion.finish())
         return;
 
+    const auto operation = m_operation;
     const bool canSeekForwardDidChange = updateCanSeekForward();
     m_pipeline->setPaused(true);
-    setState(Paused);
-    if (canSeekForwardDidChange)
+    if (operation == m_operation)
+        setState(Paused);
+    if (operation == m_operation && canSeekForwardDidChange)
         emit canSeekForwardChanged(m_canSeekForward);
-    emit endOfMedia();
+    if (operation == m_operation && m_completion.isMediaFinished())
+        emit endOfMedia();
 }
