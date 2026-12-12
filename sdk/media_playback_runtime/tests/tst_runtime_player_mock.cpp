@@ -222,19 +222,20 @@ public:
     media_sdk::Result<media_sdk::runtime::AudioTempoOutput> process(
         media_sdk::runtime::AudioBufferView input) override
     {
-        ++processCount;
+        const auto processMode = mode;
         lastInputGeneration = input.generation;
         lastInputRate = input.playbackRate;
-        if (!configured || mode == ProcessMode::Fail) {
+        ++processCount;
+        if (!configured || processMode == ProcessMode::Fail) {
             return media_sdk::Result<media_sdk::runtime::AudioTempoOutput>::failure(
                 error("tempo process failed"));
         }
-        if (mode == ProcessMode::NoOutput) {
+        if (processMode == ProcessMode::NoOutput) {
             return media_sdk::Result<media_sdk::runtime::AudioTempoOutput>::success({});
         }
 
         media_sdk::runtime::AudioTempoOutput output;
-        if (mode == ProcessMode::SplitOutput) {
+        if (processMode == ProcessMode::SplitOutput) {
             const auto split = input.bytes.size() / 2;
             output.buffers.push_back({
                 .bytes = std::vector<std::byte>(input.bytes.begin(), input.bytes.begin() + split),
@@ -346,9 +347,12 @@ public:
                 .diagnostics = {},
             });
         }
+        const auto status = nextStatus;
+        if (onPresent)
+            onPresent();
         return {
             .id = completedId,
-            .status = nextStatus,
+            .status = status,
         };
     }
 
@@ -394,6 +398,7 @@ public:
     mutable std::mutex mutex;
     media_sdk::runtime::IVideoPresenterEvents* events = nullptr;
     media_sdk::runtime::PresentStatus nextStatus = media_sdk::runtime::PresentStatus::Queued;
+    std::function<void()> onPresent;
     media_sdk::VideoFrame lastFrame {};
     media_sdk::runtime::PresentTiming lastTiming {};
     media_sdk::runtime::PresentId nextPresentId = 0;
@@ -1151,6 +1156,188 @@ void tempoProcessorSupportsZeroAndMultipleOutputBuffers()
     assert(diagnostics.audioTempoInputSamples == 32);
     assert(diagnostics.audioTempoOutputSamples == 16);
     assert(diagnostics.audioWritten == 2);
+}
+
+void emptyTempoOutputKeepsSeekClockThroughEof()
+{
+    MockAudioOutput audio;
+    audio.resetClockToZeroOnFlush = true;
+    MockPresenter presenter;
+    MockAudioTempoProcessor tempo;
+    tempo.mode = MockAudioTempoProcessor::ProcessMode::NoOutput;
+    MockRuntimeEvents events;
+    media_sdk::runtime::RuntimePlayerConfig config;
+    config.playbackRate = 1.5;
+    auto player = makePlayer(audio, presenter, tempo, config, &events);
+    assert(player.open().ok());
+
+    player.seek(20000ms);
+    discardFramePushResult(player.enqueueAudio(runtimeAudio(1, 2, 20000ms)));
+    assert(waitUntil([&tempo] { return tempo.processCount == 1; }));
+    assert(player.clock().position == 20000ms);
+    discardFramePushResult(player.enqueueVideo(runtimeVideo(1, 2, 19960ms)));
+    player.enqueueEndOfStream(1, 2);
+    assert(waitUntil([&events] { return events.eofPresentedCount == 1; }));
+    assert(presenter.presentCount == 1 && presenter.timing().pts == 19960ms);
+    assert(audio.writeCount == 0 && tempo.drainCount == 1);
+    assert(player.clock().position == 20000ms);
+}
+
+void stalledAudioDoesNotBlockDecoder(double rate)
+{
+    MockAudioOutput audio;
+    MockPresenter presenter;
+    presenter.nextStatus = media_sdk::runtime::PresentStatus::Presented;
+    MockAudioTempoProcessor tempo;
+    tempo.mode = MockAudioTempoProcessor::ProcessMode::NoOutput;
+    MockRuntimeEvents events;
+    media_sdk::runtime::RuntimePlayerConfig config;
+    config.playbackRate = rate;
+    config.videoQueueCapacity = 1;
+    auto player = makePlayer(audio, presenter, tempo, config, &events);
+    assert(player.open().ok());
+
+    discardFramePushResult(player.enqueueAudio(runtimeAudio(1, 1, 0ms)));
+    assert(waitUntil([&] { return rate == 1.0 ? audio.writeCount == 1 : tempo.processCount == 1; }));
+    discardFramePushResult(player.enqueueVideo(runtimeVideo(1, 1, 10ms)));
+    discardFramePushResult(player.enqueueVideo(runtimeVideo(1, 1, 180ms)));
+    // A full queue alone must not make the scheduler present a future frame.
+    assert(waitUntil([&player] { return player.diagnostics().videoWaited >= 2; }));
+    assert(presenter.presentCount == 0);
+
+    auto producer = std::async(std::launch::async, [&player] {
+        return player.enqueueVideo(runtimeVideo(1, 1, 210ms)).status;
+    });
+    assert(producer.wait_for(500ms) == std::future_status::ready);
+    assert(producer.get() == media_sdk::runtime::RuntimeFramePushStatus::Backpressured);
+    assert(presenter.presentCount == 1 && presenter.timing().pts == 10ms);
+    // The remaining video must advance at the selected rate until audio resumes.
+    assert(waitUntil([&player] { return player.clock().position >= 30ms; }));
+
+    tempo.mode = MockAudioTempoProcessor::ProcessMode::PassThrough;
+    discardFramePushResult(player.enqueueAudio(runtimeAudio(1, 1, 0ms)));
+    assert(waitUntil([&player] { return player.diagnostics().audioWritten > 0
+                                      && player.clock().position == 0ms; }));
+    audio.setClock(180ms, 1);
+    player.enqueueEndOfStream(1, 1);
+    assert(waitUntil([&events] { return events.eofPresentedCount == 1; }));
+    assert(presenter.presentCount == 3 && presenter.timing().pts == 210ms);
+}
+
+void videoPastDrainedAudioStillReachesEof()
+{
+    MockAudioOutput audio;
+    audio.resetClockToZeroOnFlush = true;
+    MockPresenter presenter;
+    presenter.nextStatus = media_sdk::runtime::PresentStatus::Presented;
+    MockAudioTempoProcessor tempo;
+    tempo.mode = MockAudioTempoProcessor::ProcessMode::NoOutput;
+    MockRuntimeEvents events;
+    media_sdk::runtime::RuntimePlayerConfig config;
+    config.playbackRate = 1.5;
+    auto player = makePlayer(audio, presenter, tempo, config, &events);
+    assert(player.open().ok());
+
+    player.seek(306ms);
+    discardFramePushResult(player.enqueueAudio(runtimeAudio(1, 2, 306ms)));
+    discardFramePushResult(player.enqueueVideo(runtimeVideo(1, 2, 310ms)));
+    assert(waitUntil([&player] { return player.diagnostics().videoWaited > 0; }));
+    assert(presenter.presentCount == 0);
+    discardFramePushResult(player.enqueueVideo(runtimeVideo(1, 2, 430ms)));
+    player.enqueueEndOfStream(1, 2);
+    assert(waitUntil([&events] { return events.eofPresentedCount == 1; }));
+    assert(presenter.presentCount == 2 && presenter.timing().pts == 430ms);
+    assert(player.clock().position >= 425ms);
+    assert(audio.writeCount == 0 && tempo.drainCount == 1);
+}
+
+void stalePreviewFailureCannotReplaceNewSeek()
+{
+    MockAudioOutput audio;
+    MockPresenter presenter;
+    MockRuntimeEvents events;
+    auto player = makePlayer(audio, presenter, events);
+    assert(player.open().ok());
+    player.seek(1280ms);
+    player.pause();
+    presenter.nextStatus = media_sdk::runtime::PresentStatus::DeviceLost;
+    presenter.onPresent = [&] {
+        if (presenter.presentCount != 1)
+            return;
+        // A new seek overtakes the old present() call before it reports failure.
+        player.seek(500ms);
+        presenter.nextStatus = media_sdk::runtime::PresentStatus::Presented;
+        discardFramePushResult(player.enqueueVideo(runtimeVideo(1, 3, 510ms)));
+    };
+    discardFramePushResult(player.enqueueVideo(runtimeVideo(1, 2, 1240ms)));
+    assert(waitUntil([&] { return events.fallbackRequestCount || presenter.presentCount == 2; }));
+    assert(events.fallbackRequestCount == 0 && player.timeline().generation == 3);
+    assert(presenter.timing().pts == 510ms && player.clock().paused);
+}
+
+void pausedPreviewFallbackRetainsSeekPositionWithoutTempoOutput()
+{
+    MockAudioOutput audio;
+    audio.resetClockToZeroOnFlush = true;
+    MockPresenter presenter;
+    presenter.nextStatus = media_sdk::runtime::PresentStatus::DeviceLost;
+    MockAudioTempoProcessor tempo;
+    tempo.mode = MockAudioTempoProcessor::ProcessMode::NoOutput;
+    MockRuntimeEvents events;
+    media_sdk::runtime::RuntimePlayerConfig config;
+    config.playbackRate = 1.5;
+    auto player = makePlayer(audio, presenter, tempo, config, &events);
+    assert(player.open().ok());
+    player.seek(1280ms);
+    player.pause();
+    discardFramePushResult(player.enqueueAudio(runtimeAudio(1, 2, 1280ms)));
+    assert(waitUntil([&tempo] { return tempo.processCount == 1; }));
+    discardFramePushResult(player.enqueueVideo(runtimeVideo(1, 2, 1240ms)));
+    assert(waitUntil([&events] { return events.fallbackRequestCount == 1; }));
+    assert(events.lastAction.resumePosition == 1280ms);
+    player.completeSeek(1, 3);
+    assert(player.clock().paused && player.clock().position == 1280ms);
+}
+
+void slowVideoSeekTailIsNotDroppedAsLate()
+{
+    MockAudioOutput audio;
+    MockPresenter presenter;
+    MockRuntimeEvents events;
+    auto player = makePlayer(audio, presenter, events);
+    assert(player.open().ok());
+    player.seek(6400ms);
+    audio.setClock(6400ms, 2);
+    // At 5 fps the only remaining frame covers [6200, 6400) ms.
+    discardFramePushResult(player.enqueueVideo(runtimeVideo(1, 2, 6200ms)));
+    player.enqueueEndOfStream(1, 2);
+    assert(waitUntil([&events] { return events.eofPresentedCount == 1; }));
+    assert(presenter.presentCount == 1 && presenter.timing().pts == 6200ms);
+    assert(player.diagnostics().videoDroppedLate == 0);
+}
+
+void tempoFailureCancelsPendingSeekPreview()
+{
+    MockAudioOutput audio;
+    MockPresenter presenter;
+    MockAudioTempoProcessor tempo;
+    tempo.mode = MockAudioTempoProcessor::ProcessMode::Fail;
+    MockRuntimeEvents events;
+    media_sdk::runtime::RuntimePlayerConfig config;
+    config.playbackRate = 1.5;
+    auto player = makePlayer(audio, presenter, tempo, config, &events);
+    assert(player.open().ok());
+    player.seek(500ms);
+    audio.setClock(500ms, 2);
+    discardFramePushResult(player.enqueueVideo(runtimeVideo(1, 2, 900ms)));
+    assert(waitUntil([&player] { return player.diagnostics().videoWaited > 0; }));
+
+    discardFramePushResult(player.enqueueAudio(runtimeAudio(1, 2, 500ms)));
+    assert(waitUntil([&events] { return events.errorCount == 1; }));
+    assert(player.clock().paused);
+    assert(!waitUntil([&presenter] { return presenter.presentCount > 0; }, 50ms));
+    assert(player.enqueueVideo(runtimeVideo(1, 2, 940ms)).status
+           == media_sdk::runtime::RuntimeFramePushStatus::Cancelled);
 }
 
 void tempoFailurePausesUntilSeekRebuildsGeneration()
@@ -2363,6 +2550,14 @@ int main()
     audioFramesAreWrittenToInjectedAudioOutput();
     audioWritesCarryConfiguredPlaybackRate();
     tempoProcessorSupportsZeroAndMultipleOutputBuffers();
+    emptyTempoOutputKeepsSeekClockThroughEof();
+    stalledAudioDoesNotBlockDecoder(1.0);
+    stalledAudioDoesNotBlockDecoder(1.5);
+    videoPastDrainedAudioStillReachesEof();
+    stalePreviewFailureCannotReplaceNewSeek();
+    pausedPreviewFallbackRetainsSeekPositionWithoutTempoOutput();
+    slowVideoSeekTailIsNotDroppedAsLate();
+    tempoFailureCancelsPendingSeekPreview();
     tempoFailurePausesUntilSeekRebuildsGeneration();
     seekGapSilenceUsesPlaybackDuration();
     audioControlsApplyGainAndMuteBeforeAudioWrite();

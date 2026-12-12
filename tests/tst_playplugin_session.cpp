@@ -235,6 +235,21 @@ private slots:
         QCOMPARE(h.engine->playbackState(), PlayerEngine::Playing);
     }
 
+    void clockPastDurationStillResumesBeforeEof()
+    {
+        SessionHarness h;
+        QVERIFY(h.start());
+        // A non-zero stream start can put the clock past the duration while frames remain.
+        h.calls.emitPosition(60320ms);
+        QCoreApplication::processEvents();
+        QCOMPARE(h.engine->position(), h.engine->duration());
+        QVERIFY(!h.engine->canSeekForward());
+        QVERIFY(h.session.deactivateSurface(&h.a));
+        QVERIFY(h.session.activateSurface(&h.b));
+        QCOMPARE(h.calls.play, 2);
+        QCOMPARE(h.engine->playbackState(), PlayerEngine::Playing);
+    }
+
     void forwardAtEndSupersedesQueuedEof()
     {
         SessionHarness h;
@@ -271,12 +286,45 @@ private slots:
         QVERIFY(!h.engine->canSeekForward());
         QVERIFY(h.session.deactivateSurface(&h.a));
         h.calls.emitSeekCompleted(60000ms, 59960ms);
+        h.calls.emitPosition(59960ms);
         QCoreApplication::processEvents();
         QVERIFY(h.session.activateSurface(&h.b));
         QCOMPARE(h.calls.play, 1);
         QCOMPARE(h.engine->playbackState(), PlayerEngine::Paused);
+        QVERIFY(!h.engine->canSeekForward());
+        QCOMPARE(h.engine->position(), h.engine->duration());
         h.engine->seek(5000);
         QCOMPARE(h.calls.lastSeekMode, media_sdk::SeekPlaybackMode::PreservePlaybackState);
+    }
+
+    void newIntentSupersedesSeekToEnd()
+    {
+        SessionHarness h;
+        QVERIFY(h.start());
+        connect(h.engine, &PlayerEngine::canSeekForwardChanged, &h.session, [&](bool available) {
+            if (!available)
+                h.engine->seek(5000);
+        }, Qt::SingleShotConnection);
+        h.engine->seek(h.engine->duration());
+        QCOMPARE(h.calls.lastSeek, 5000ms);
+        QVERIFY(h.session.deactivateSurface(&h.a));
+        QVERIFY(h.session.activateSurface(&h.b));
+        QCOMPARE(h.calls.play, 2);
+
+        h.engine->pause();
+        h.engine->seek(h.engine->duration());
+        h.calls.emitSeekCompleted(60000ms, 59960ms);
+        QCoreApplication::processEvents();
+        h.engine->play();
+        QVERIFY(h.session.deactivateSurface(&h.b));
+        QVERIFY(h.session.activateSurface(&h.a));
+        QCOMPARE(h.calls.play, 4);
+
+        h.engine->seek(h.engine->duration());
+        h.engine->open(second);
+        QVERIFY(h.session.deactivateSurface(&h.a));
+        QVERIFY(h.session.activateSurface(&h.b));
+        QCOMPARE(h.calls.play, 6);
     }
 
     void reentrantDeactivationDuringReplay()

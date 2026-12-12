@@ -88,9 +88,9 @@ bool PlayerEngine::hasOpenSession() const
 
 bool PlayerEngine::canResumeAfterNavigation() const
 {
-    // 导航可能在跳到片尾和收到最终 EOF 之间暂停播放。
+    // 非零起始时间戳可能让进度条提前到顶。只有明确跳到片尾才在 EOF 前禁止续播。
     return !m_closing && m_state == Paused && hasOpenSession()
-        && !m_completion.isMediaFinished() && (m_duration <= 0 || m_position < m_duration);
+        && !m_completion.isMediaFinished() && !m_seekToEndRequested;
 }
 
 void PlayerEngine::beginClose()
@@ -182,6 +182,7 @@ void PlayerEngine::play()
         return;
 
     const auto operation = m_operation;
+    m_seekToEndRequested = false;
     m_pipeline->setPaused(false);
     if (operation == m_operation)
         setState(Playing);
@@ -219,6 +220,7 @@ void PlayerEngine::resetMedia()
     m_state = Stopped;
     m_position = 0;
     m_duration = 0;
+    m_seekToEndRequested = false;
     m_mediaInfo = nullptr;
     m_currentUrl.clear();
     m_completion.resetForStop();
@@ -273,6 +275,7 @@ void PlayerEngine::seek(qint64 positionMs)
         return;
 
     // 立即更新 UI 进度条（不等音频时钟重建）
+    m_seekToEndRequested = targetPositionMs == m_duration;
     m_position = targetPositionMs;
     refreshCanSeekForward();
     if (rateAvailable && m_seekState.isPending(seekGeneration))
@@ -366,7 +369,8 @@ void PlayerEngine::onEndOfFile()
 
 void PlayerEngine::onDecoderPosition(qint64 posMs)
 {
-    if (!m_seekState.acceptsPositionUpdate())
+    // 尾帧 PTS 通常早于片长，预览期间保留用户指定的片尾位置。
+    if (!m_seekState.acceptsPositionUpdate() || m_seekToEndRequested)
         return;
     // 音频最后一个缓冲区的时钟可能略超出容器时长。
     if (m_duration > 0)

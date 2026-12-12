@@ -119,6 +119,13 @@ public:
     }
 
     [[nodiscard]]
+    bool hasBlockedWriter() const
+    {
+        std::scoped_lock lock(m_mutex);
+        return m_blockedWriters != 0 && m_queue.size() >= m_capacity;
+    }
+
+    [[nodiscard]]
     Generation generation() const
     {
         std::scoped_lock lock(m_mutex);
@@ -155,10 +162,13 @@ private:
         const bool backpressured = !m_aborted && !m_closed && m_queue.size() >= m_capacity;
         const auto waitStart = std::chrono::steady_clock::now();
         if (backpressured) {
-            m_notFull.wait(lock, [this]()
+            ++m_blockedWriters;
+            m_notFull.wait(lock, [this, &entry]()
             {
-                return m_aborted || m_closed || m_queue.size() < m_capacity;
+                return m_aborted || m_closed || m_queue.size() < m_capacity
+                    || entry.frame.sessionId != m_sessionId || entry.frame.generation != m_generation;
             });
+            --m_blockedWriters;
         }
         const auto waitTime = backpressured
             ? std::chrono::duration_cast<std::chrono::microseconds>(
@@ -191,6 +201,7 @@ private:
     std::condition_variable m_notEmpty;
     std::condition_variable m_notFull;
     std::deque<Entry> m_queue;
+    std::size_t m_blockedWriters = 0;
     std::size_t m_highWatermark = 0;
     SessionId m_sessionId = 0;
     Generation m_generation = 0;

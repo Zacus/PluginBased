@@ -147,6 +147,7 @@ private:
     double        m_playbackRate = 1.0;
     bool          m_playbackRateChangePending = false;
     bool          m_canSeekForward = false;
+    bool          m_seekToEndRequested = false;
     PlaybackCompletionTracker m_completion;
     PlaybackSeekState m_seekState;
     QString       m_errorString;

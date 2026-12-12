@@ -207,12 +207,17 @@ void blockedPushRejectsFrameWhenResetChangesGeneration()
         return queue.push(makeFrame(10, 2, 200));
     });
 
-    std::this_thread::sleep_for(20ms);
+    const auto deadline = std::chrono::steady_clock::now() + 1s;
+    while (!queue.hasBlockedWriter() && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::yield();
+    assert(queue.hasBlockedWriter());
     queue.reset(10, 3);
-
+    assert(queue.push(makeFrame(10, 3, 300)).status
+        == media_sdk::runtime::RuntimeFramePushStatus::Accepted);
+    assert(future.wait_for(1s) == std::future_status::ready);
     const auto result = future.get();
     assert(result.status == media_sdk::runtime::RuntimeFramePushStatus::RejectedGeneration);
-    assert(queue.size() == 0);
+    assert(!queue.hasBlockedWriter() && queue.size() == 1);
 }
 
 } // namespace
