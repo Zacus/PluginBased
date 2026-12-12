@@ -472,7 +472,7 @@ def main():
     require(len(re.findall(r"^\s+- platform:", build_job, re.MULTILINE)) == 3,
             "CI matrix should define exactly three native platforms")
     for required in (
-        "runner: macos-14", "qt_host: mac", "qt_arch: clang_64",
+        "runner: macos-15", "qt_host: mac", "qt_arch: clang_64",
         "qt_kit: macos", "package_glob: '*.dmg'",
         "runner: ubuntu-22.04", "qt_host: linux", "qt_arch: gcc_64",
         "qt_kit: gcc_64", "package_glob: '*.tar.gz'",
@@ -502,10 +502,19 @@ def main():
             "CI should rely on the same pinned FetchContent declaration as local builds")
     require("VCPKG_ROOT: ${{ github.workspace }}/vcpkg" in workflow,
             "CI should expose the fixed vcpkg checkout to CMake Presets")
-    require("QT_ROOT: ${{ runner.temp }}/Qt/6.8.3/${{ matrix.qt_kit }}" in workflow,
-            "CI should expose each exact official Qt kit to CMake Presets")
-    require("VCPKG_DOWNLOADS: ${{ runner.temp }}/vcpkg-downloads" in workflow,
-            "CI should use an explicit reusable vcpkg downloads directory")
+    job_config, steps = build_job.split("\n    steps:", 1)
+    require(not re.search(r"\$\{\{[^}]*\brunner\s*[.\[]", job_config),
+            "runner context is unavailable before the build steps start")
+    setup = steps.split("- name: Cache Qt", 1)[0]
+    require('>> "$GITHUB_ENV"' in setup,
+            "CI should export runner-specific paths before restoring caches")
+    for path in (
+        "QT_ROOT=${{ runner.temp }}/Qt/6.8.3/${{ matrix.qt_kit }}",
+        "VCPKG_DOWNLOADS=${{ runner.temp }}/vcpkg-downloads",
+        "VCPKG_BINARY_CACHE=${{ runner.temp }}/vcpkg-binary-cache",
+        "VCPKG_BINARY_SOURCES=clear;files,${{ runner.temp }}/vcpkg-binary-cache,readwrite",
+    ):
+        require(path in setup, f"CI should export {path} for subsequent build steps")
     require("path: ${{ runner.temp }}/vcpkg-downloads" in workflow,
             "CI should cache the configured vcpkg downloads directory")
     require("path: ${{ runner.temp }}/vcpkg-binary-cache" in workflow,

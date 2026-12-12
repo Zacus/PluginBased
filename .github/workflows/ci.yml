@@ -27,7 +27,7 @@ jobs:
       matrix:
         include:
           - platform: macos
-            runner: macos-14
+            runner: macos-15
             qt_host: mac
             qt_arch: clang_64
             qt_kit: macos
@@ -47,16 +47,22 @@ jobs:
 
     env:
       VCPKG_ROOT: ${{ github.workspace }}/vcpkg
-      QT_ROOT: ${{ runner.temp }}/Qt/6.8.3/${{ matrix.qt_kit }}
-      VCPKG_DOWNLOADS: ${{ runner.temp }}/vcpkg-downloads
-      VCPKG_BINARY_CACHE: ${{ runner.temp }}/vcpkg-binary-cache
-      VCPKG_BINARY_SOURCES: clear;files,${{ runner.temp }}/vcpkg-binary-cache,readwrite
       VCPKG_MAX_RETRIES: 5
       X_VCPKG_DOWNLOAD_RETRY_DELAY_SECONDS: 10
       BUILD_PRESET: ${{ github.event_name == 'pull_request' && 'debug' || 'release' }}
       BUILD_DIR: ${{ github.event_name == 'pull_request' && 'build' || 'build-release' }}
 
     steps:
+      - name: Set dependency paths
+        shell: bash
+        run: |
+          cat >> "$GITHUB_ENV" <<'EOF'
+          QT_ROOT=${{ runner.temp }}/Qt/6.8.3/${{ matrix.qt_kit }}
+          VCPKG_DOWNLOADS=${{ runner.temp }}/vcpkg-downloads
+          VCPKG_BINARY_CACHE=${{ runner.temp }}/vcpkg-binary-cache
+          VCPKG_BINARY_SOURCES=clear;files,${{ runner.temp }}/vcpkg-binary-cache,readwrite
+          EOF
+
       - name: Checkout PluginBased
         uses: actions/checkout@v4
         with:
