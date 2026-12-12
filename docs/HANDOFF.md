@@ -1,27 +1,27 @@
 # PluginBased 开发交接
 
-2026-12-12 · `feature` 分支 · 产品版本 `1.0.0` · 播放复审修复 `f0fb8ca` · CI 修复 `467f5b4`
+2026-12-12 · `feature` 分支 · 产品版本 `1.0.0` · 跨平台播放、构建与打包复审 · 基线 `416d74a`
 
 ## 1. 接手摘要
 
-**PlayPlugin 复审发现的五项问题均已修复。** 播放中定位后立即暂停会显示目标帧，1.5 倍速快进到片尾可正常结束。明确跳到片尾后立即离页，重进会看到末帧并保持暂停。若只是流的起始时间戳让进度提前到顶，离页再返回仍可续播。故障处理和预览内存上限见第 2.6 节。
+**前轮 PlayPlugin 复审发现的五项问题均已修复。** 播放中定位后立即暂停会显示目标帧，1.5 倍速快进到片尾可正常结束。明确跳到片尾后立即离页，重进会看到末帧并保持暂停。若只是流的起始时间戳让进度提前到顶，离页再返回仍可续播。故障处理和预览内存上限见第 2.6 节。
 
-**下一步是验证三平台 CI。** 本地已修复远端运行 #51 的解析错误，尚未推送。集成时按第 6 节选择验证方式，并记录实际运行的提交号。
+**Windows 和 Linux 的默认播放管线已接入 Qt Multimedia。** 本轮完成三轮审查，修复了片尾时钟、回退与定位并发、设备切换和打包校验等问题，详见第 5.7 节。已在 macOS 上通过独立测试目标运行 Qt 输出，应用仍使用 CoreAudio。下一步是在 Windows 和 Linux 原生系统上检查构建、播放及打包。远端运行 #51 的解析问题已在本地修复，尚未推送或触发新工作流。
 
 | 接手事项 | 结论 | 入口 |
 |---|---|---|
 | 页面与播放会话 | 插件持有会话，页面可销毁。产品行为已确定并有回归测试 | [设计](superpowers/specs/2026-08-30-playplugin-persistent-session-design.md) · [实施计划](superpowers/plans/2026-08-30-playplugin-persistent-session.md) · [执行流程](../plugins/PlayPlugin/PlayPluginExecutionFlow.md) |
-| macOS 本地验证 | 本轮 Debug、Release 各 63/63 通过，5 项重点回归各通过 20 轮。另有 572 组独立测试 | 第 5.6、9 节 |
-| 播放验收 | 本轮通过 22 组实际插件场景和 48 次帧号检查。此前另有 320 次静音往返及 MP4、WAV 系统回录 | 第 5.4–5.6 节 |
-| 跨平台 | Windows、Linux 缺少默认播放后端。远端工作流解析失败，本地已修，待三平台运行 | 第 6、7 节 |
-| 发布 | 最新本地验收包为 `PluginBased-Playback`，带 `dirty` 标记。远端已有 `v1.0.0`，下次正式发布需确定新版本 | 第 5.6、6 节 |
+| macOS 本地验证 | Debug 和 Release 各通过 66/66 项，要求音频设备可用。第 9 节的五项重点回归各连续通过五轮 | 第 5.7、9 节 |
+| 历史播放验收 | 前轮通过 22 组实际插件场景、48 次帧号检查和 572 组独立测试。更早有 320 次静音往返及 MP4、WAV 系统回录 | 第 5.4–5.6 节 |
+| 跨平台 | 默认后端、构建和打包流程已调整。Windows、Linux 原生结果待验证 | 第 5.7–8 节 |
+| 发布 | 最新本地验收包为 `PluginBased-Reviewed`，带 `dirty` 标记。远端已有 `v1.0.0`，下次正式发布需确定新版本 | 第 5.7、6 节 |
 
 ### 交接时的 Git 快照
 
-以下计数基于本地保存的远端跟踪引用，包含本次交接文档提交。用 `git diff 23d9b92..f0fb8ca` 可单独查看复审后的代码和测试改动。
+以下计数基于本地保存的远端跟踪引用，包含本次跨平台代码与交接文档提交。用 `git diff 416d74a..HEAD` 查看本轮改动，前轮播放复审可看 `git diff 23d9b92..f0fb8ca`。
 
-- 相对 `origin/feature`（`5d28d39`）领先 9 个提交、落后 0 个。上轮交接为 `23d9b92`，本轮新增播放修复 `f0fb8ca` 和本文。
-- 相对 `origin/develop`（`80801f3`）领先 83 个、落后 2 个。对方独有的 `261dfab` 和 `80801f3` 均为合并提交，各自文件树与第二父提交相同，未发现需要补入的独有源码。
+- 相对 `origin/feature`（`5d28d39`）领先 10 个提交、落后 0 个。
+- 相对 `origin/develop`（`80801f3`）领先 84 个、落后 2 个。对方独有的 `261dfab` 和 `80801f3` 均为合并提交，各自文件树与第二父提交相同，未发现需要补入的独有源码。
 - 合并前按第 9 节刷新引用并复核目标分支规则。本轮未推送、未改标签。
 
 ## 2. 已完成的功能与修复
@@ -151,6 +151,7 @@ SDK 支持 0.5 到 2.0 倍速，FFmpeg 音频处理器负责保调。主时钟�
 | `sdk/media_playback_session/` | core/runtime 编排、时间线和事件路由 | `PlaybackSession`, `SessionEventRouter` |
 | `sdk/media_audio_ffmpeg/` | FFmpeg 保调音频变速 | `FfmpegAudioTempoProcessor` |
 | `sdk/media_platform_audio_macos/` | macOS CoreAudio/AudioUnit 输出 | `CoreAudioAudioOutput` |
+| `plugins/PlayPlugin/src/playback/QtAudioOutput.cpp` | Windows、Linux 默认音频输出，Qt 依赖留在插件层 | `QtAudioOutput` |
 
 ### 4.3 播放调用链
 
@@ -160,7 +161,7 @@ PlayerView → PlaybackContext.session → PlayPluginSession
     → SDK PlaybackSession
       ├─ media_core Player → demux / decode / seek
       └─ RuntimePlayer → clock / queue / A/V scheduling
-          ├─ CoreAudioAudioOutput
+          ├─ CoreAudioAudioOutput (macOS) / QtAudioOutput (Windows, Linux)
           └─ QtRhiVideoPresenter → FFmpegSurface → Qt 场景图
 ```
 
@@ -285,6 +286,25 @@ Metal 音视频、OpenGL CPU 帧音视频和 Metal 纯视频各跑 5 组，共 1
 
 **本地验收包。** `dist/PluginBased-Playback-1.0.0-macOS.dmg` 由 `f0fb8ca` 提交前的工作区生成，包内身份为 `1.0.0+g23d9b922.dirty`。通过临时打包配置单独命名，保留前两份归档。已通过 169 个二进制文件的依赖检查、本地 ad hoc 签名及 DMG 完整性校验，未公证、未发布。SHA-256 为 `532b68167f841af16388d134ed6df37ba826a03b468b2da4e2152ac242d964db`。
 
+### 5.7 2026-12-12 跨平台播放、打包与复审
+
+**构建和部署。** 为静态 SDK 开启位置无关代码，限制 Apple 专用源文件与框架的使用范围，补上 MSVC UTF-8、DLL 符号和测试运行路径配置。基准测试按平台采集进程资源。Windows 打包查找 `windeployqt.exe`、主程序和发布版运行库，Linux 和 Windows 均补充 Qt 多媒体插件的部署检查。Linux CI 配置 PulseAudio 虚拟输出，要求设备用例实际执行。
+
+**播放。** [PlaybackPipeline](../plugins/PlayPlugin/src/playback/PlaybackPipeline.cpp) 在 Windows 和 Linux 默认使用 [QtAudioOutput](../plugins/PlayPlugin/src/playback/QtAudioOutput.cpp)。独立线程管理 `QAudioSink`，暂停保留队列，定位丢弃旧时间线并重建设备。运行时对纯视频跳过音频初始化和排空，对写入或排空时的设备故障报告错误。Windows 路径通过原生宽字符传给文件系统，再以 UTF-8 交给 FFmpeg。
+
+**三轮审查与修复。** 首轮用测试复现了纯视频在 EOF 后时钟继续推进、定位与渲染回退并发时音频代次落后等问题。第二轮补测设备尚未完成暂停或清空时发起定位，并检查旧构建和旧测试结果是否混入新产物。第三轮复核后未发现阻碍本地提交的问题。
+
+| 范围 | 修复及回归依据 |
+|---|---|
+| 播放时序 | EOF 冻结纯视频时钟并停止后续进度通知。定位可立即替换旧时间线，返回前会等回退和定位各自完成设备操作。[运行时测试](../sdk/media_playback_runtime/tests/tst_runtime_player_mock.cpp) 分别阻塞暂停与清空，校验定位返回时的设备代次和后续帧入队。 |
+| 音频设备 | 定位重建时重新选择默认输出。Windows 将 Float32 交给 Qt 启动时转换，设备空闲但无可写空间时继续检查排空。新增首次在工作线程查询设备、44.1 kHz 和单声道回归。 |
+| 构建与工具 | [MSVC 配置](../cmake/QtQuickComponentsMsvc.cmake) 只在构建副本内给时间线模型与主题单例补齐 DLL 导出和导入。媒体测试在释放文件句柄后清理样本。新增 [基准工具实测](../tests/video_benchmark_native_checks.py)，覆盖中文与空格路径。Linux 读取实际 RSS，采样失败和上一轮多余结果不能使本轮报告误判通过。 |
+| 打包与 CI | 缺 Qt 平台或多媒体插件、依赖工具失败、未解析的 Linux 依赖及放错目录的 Windows DLL 都会阻止验证通过。多配置 Windows 构建优先收集 Release 文件。仅推送版本标签可发布，手动运行只验证和打包。 |
+
+**本机验证。** macOS arm64、Qt 6.8.3 上 Debug 和 Release 各通过 66/66 项 CTest。设置 `PLUGINBASED_REQUIRE_AUDIO_DEVICE=1`，第 9 节第一组五项测试各连续通过五轮。工作流通过 `actionlint` 和 CI 契约检查。手动启动 Debug 宿主，确认两个插件加载、播放页打开和正常退出。Qt 输出模拟测试覆盖部分写入、过期请求、暂停、关闭与设备断开。集成测试使用真实 SDK、默认音频设备和测试画面接收器，覆盖中文路径、纯视频、44.1/48 kHz 静音 WAV、单声道 MOV、5 ms 短音频、跨页恢复、1.5 倍速定位、单次 EOF 和播放中关闭。测试素材静音，实际音质和目标平台画面同步仍需实机验收。
+
+**复审验收包。** `dist/PluginBased-Reviewed-1.0.0-macOS.dmg` 使用临时配置单独命名，保留之前四份归档。由本次提交前的工作区生成，身份为 `1.0.0+g416d74a0.dirty`。打包器从独立打包目录直接制作镜像，保留框架符号链接和插件签名属性。通过 169 个二进制文件的依赖检查和镜像校验，只读挂载后验证了 ad hoc 签名、框架链接、`build-info.json` 和程序的 `--build-info`。未公证、未发布。SHA-256 为 `ac782e058b9cd210932c6f5e409b6b4c5f178527a3d77c3bb490fd73531fec96`。
+
 ## 6. CI 与发布行为
 
 [GitHub Actions 工作流](../.github/workflows/ci.yml)覆盖 macOS 15、Ubuntu 22.04、Windows Server 2022。**仅推送 `feature` 分支不会触发 push 工作流。** 如需验证该分支，可以创建或更新 PR，或在 Actions 中手动选择该分支运行。
@@ -292,7 +312,7 @@ Metal 音视频、OpenGL CPU 帧音视频和 Metal 纯视频各跑 5 组，共 1
 | 触发条件 | 执行内容 |
 |---|---|
 | `pull_request` | Debug 构建和 CTest |
-| 推送到 `main` 或手动 `workflow_dispatch` 选择分支 | Release 构建、CTest、打包和 SHA-256 校验文件 |
+| 推送到 `main` 或手动 `workflow_dispatch` | Release 构建、CTest、打包和 SHA-256 校验文件。手动指定版本标签也不会创建 Release |
 | 推送 `v*` 标签 | 校验标签格式和产品版本，启用正式构建检查。三平台包通过后，由独立任务校验归档和摘要并创建 GitHub Release |
 
 [远端运行 #51](https://github.com/Zacus/PluginBased/actions/runs/32038919628) 对应 `5d28d39`，因任务级 `env` 引用了不可用的 `runner.temp` 而未启动任何作业。`467f5b4` 将四个依赖路径变量移到首个步骤写入 `GITHUB_ENV`，并按 [GitHub 的镜像退役公告](https://github.com/actions/runner-images/issues/13518) 将 macOS 运行器改为 `macos-15`。`actionlint` 和 CI 契约测试已通过，远端尚未运行修复版。
@@ -301,15 +321,15 @@ Metal 音视频、OpenGL CPU 帧音视频和 Metal 纯视频各跑 5 组，共 1
 
 ## 7. 已知限制与注意事项
 
-- **Windows 和 Linux 的默认播放后端缺失。** [PlaybackPipeline::createSdkRuntimeChain](../plugins/PlayPlugin/src/playback/PlaybackPipeline.cpp) 在没有注入测试工厂时只为 Apple 创建 CoreAudio 输出和适配器。其他平台默认打开媒体会报后端不可用。构建、模拟测试和打包通过仍需另做实机播放验收。
+- **Windows 和 Linux 尚未原生验收。** Windows 由 Qt 在启动设备时处理格式转换，Linux 优先使用 Float32，必要时转换为 Int16。带音轨的媒体需要兼容的默认输出设备。无设备时相应集成用例默认跳过，可按 [BUILD.md](../BUILD.md#播放与音频设备验证) 要求设备可用。纯视频用例始终执行。
 - **正式构建检查包括未跟踪文件。** [构建身份脚本](../cmake/GenerateBuildInfo.cmake)读取 `git status --porcelain --untracked-files=normal`。未提交的变更和未被忽略的未跟踪文件都会使构建标记为 `dirty`。发布时使用干净检出。
 - 解码器直接渲染 F1 的实测结论仍为 NO-GO。F2 按产品决策启用，未证实性能收益，详见第 3.2 节。
 - 不直接修改或提交 `build/`、`build-release/`、`dist/`、`benchmark_media/`、`benchmark_artifacts/` 下的生成内容。
 
 ## 8. 后续工作
 
-1. **集成时跑三平台 CI。** 刷新引用并复核第 1 节的差异。推送分支后通过 PR 验证 Debug，通过手动工作流验证 Release。记录运行链接和对应提交，核对 DMG、tar.gz、zip 及校验文件。
-2. **按目标平台安排后端开发。** 若要求 Windows 或 Linux 实际播放，需补齐平台音频输出并接入默认播放链，随后用同一组媒体覆盖播放、离页、恢复、定位、倍速和 EOF。
+1. **在目标系统验收。** 分别在 Windows MSVC 2022 和 Ubuntu 上构建 Debug、Release，执行 CTest 并核对实际执行的音频用例。在干净环境解压 zip 或 tar.gz，使用带声音的媒体复核画面、声音、音量、静音、离页恢复、变速、定位和 EOF。再测试更换默认输出后定位、片尾拔出音频设备和无设备时播放纯视频。
+2. **集成时跑三平台 CI。** 刷新引用并复核第 1 节的差异。确认可公开代码后，通过 PR 验证 Debug，通过手动工作流验证 Release。记录运行链接和对应提交，核对 DMG、tar.gz、zip 及校验文件。
 3. **发布前重建。** 确定新版本，在干净且标签与产品版本匹配的检出中，按 [BUILD.md](../BUILD.md#产品版本与构建身份) 启用正式构建校验。执行 Release 构建、CTest、打包和依赖检查，核对包内 `build-info.json` 中的提交、标签与源码状态。
 
 ## 9. 常用定位命令
@@ -324,9 +344,14 @@ git log --oneline origin/feature..feature
 git log --oneline feature..origin/develop
 ```
 
-完成第 5.2 节的 Debug 构建后，可运行以下聚焦测试。复现时序问题时给第一条命令追加 `--repeat until-fail:20`。
+完成第 5.2 节的 Debug 构建后，可运行以下聚焦测试。复现时序问题时可将重复次数调到 20 轮。
 
 ```bash
+# 第 5.7 节的 Qt 播放、解码、运行时和基准测试共 5 项，要求默认音频设备可用
+PLUGINBASED_REQUIRE_AUDIO_DEVICE=1 ctest --test-dir build --output-on-failure --no-tests=error \
+  --repeat until-fail:5 --parallel 3 \
+  -R '^(playplugin_qt_audio_(output|integration)|media_sdk_(playback_runtime_player_mock|core_playback_worker)|video_benchmark_native_checks)$'
+
 # 页面、播放管线及 SDK 共 12 项
 ctest --test-dir build --output-on-failure --no-tests=error \
   -R '^(plugin_page_lifecycle|playplugin_(navigation|session|playback|presenter|sdk_playback_adapter)|media_sdk_(core_(playback_worker|ffmpeg_integration)|playback_(runtime_player_mock|session_(event_router|contract|fallback))))$'

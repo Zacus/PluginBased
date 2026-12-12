@@ -110,7 +110,7 @@ def prepare_fixtures(args: argparse.Namespace) -> None:
         "--seconds", str(args.seconds),
         "--bitrate", "2000000",
     ]
-    completed = subprocess.run(command, text=True, capture_output=True)
+    completed = subprocess.run(command, encoding="utf-8", errors="replace", capture_output=True)
     if completed.returncode != 0:
         sys.stderr.write(completed.stdout)
         sys.stderr.write(completed.stderr)
@@ -210,12 +210,13 @@ def run_suite(args: argparse.Namespace) -> None:
             for kind, path in media_paths(args).items()
         },
     }
-    write_json(args.output_dir / "suite.json", suite)
     selected = set(args.case or [])
     scenarios = [item for item in scenario_matrix() if not selected or item["id"] in selected]
     missing = selected - {item["id"] for item in scenarios}
     if missing:
         fail(f"Unknown playback-rate cases: {', '.join(sorted(missing))}")
+    suite["case_ids"] = [scenario["id"] for scenario in scenarios]
+    write_json(args.output_dir / "suite.json", suite)
 
     for scenario in scenarios:
         case_dir = args.output_dir / scenario["id"]
@@ -227,8 +228,8 @@ def run_suite(args: argparse.Namespace) -> None:
         output = case_dir / f"run-{run_index:02d}.json"
         command = runner_command(args, scenario, output)
         print(f"[{scenario['id']}] run {run_index}/{args.runs}")
-        completed = subprocess.run(command, text=True, capture_output=True)
-        if output.is_file():
+        completed = subprocess.run(command, encoding="utf-8", errors="replace", capture_output=True)
+        if completed.returncode == 0 and output.is_file():
             result = load_json(output)
         else:
             result = {"completed": False, "error": completed.stderr.strip()}
@@ -277,8 +278,15 @@ def summarize_case(case: dict[str, Any], results: list[dict[str, Any]]) -> dict[
     fps = float(completed[0].get("media", {}).get("fps", 0.0)) if completed else 0.0
     wall_errors = []
     pitch_errors = []
+    rss_growth = []
     for result in completed:
-        expected_wall = float(result.get("timing", {}).get("expected_wall_ms", 0.0))
+        timing = result["timing"]
+        before = timing.get("rss_before_bytes")
+        after = timing.get("rss_after_bytes")
+        if (isinstance(before, int) and before > 0 and isinstance(after, int) and after > 0
+                and timing.get("rss_growth_bytes") == after - before):
+            rss_growth.append(after - before)
+        expected_wall = float(timing.get("expected_wall_ms", 0.0))
         if expected_wall > 0.0:
             wall_errors.append(abs(float(result["timing"]["wall_ms"]) - expected_wall)
                                * 100.0 / expected_wall)
@@ -317,8 +325,8 @@ def summarize_case(case: dict[str, Any], results: list[dict[str, Any]]) -> dict[
         "cpu_median_ms": median(cpu),
         "rss_median_bytes": median(
             [float(item["timing"]["max_rss_bytes"]) for item in completed]),
-        "rss_growth_worst_bytes": max(
-            (int(item["timing"].get("rss_growth_bytes", 0)) for item in completed), default=0),
+        "rss_growth_worst_bytes": (max(rss_growth, default=None)
+                                   if len(rss_growth) == len(completed) else None),
         "startup_median_ms": median([startup_ms(item) for item in completed]),
     }
 
@@ -336,17 +344,26 @@ def evaluate(directory: Path) -> dict[str, Any]:
         media.setdefault("fixture", fixture_descriptions.get(kind, "unknown"))
     summaries: dict[str, Any] = {}
     failures: list[str] = []
-    required_runs = max(3, int(suite.get("runs", 0)))
+    run_count = int(suite.get("runs", 3))
+    required_runs = max(3, run_count)
+    # Older suites only recorded the run count, so discover their cases as before.
+    case_ids = set(suite["case_ids"]) if "case_ids" in suite else None
     for case_dir in sorted(path for path in directory.iterdir() if path.is_dir()):
+        if case_ids is not None and case_dir.name not in case_ids:
+            continue
         case_path = case_dir / "case.json"
         if not case_path.is_file():
             continue
         case = load_json(case_path)
-        results = [load_json(path) for path in sorted(case_dir.glob("run-*.json"))]
+        run_paths = (case_dir / f"run-{index:02d}.json" for index in range(1, run_count + 1))
+        results = [load_json(path) for path in run_paths if path.is_file()]
         summary = summarize_case(case, results)
         summaries[case["id"]] = summary
         if summary["completed_count"] < required_runs:
-            failures.append(f"{case['id']}: completed {summary['completed_count']}/{required_runs} runs")
+            reason = next((item["error"] for item in results
+                           if not item.get("completed") and item.get("error")), "")
+            failure = f"{case['id']}: completed {summary['completed_count']}/{required_runs} runs"
+            failures.append(f"{failure}: {reason}" if reason else failure)
             continue
         if not case["legacy"] and case["scenario"] == "steady":
             if summary["wall_error_worst_percent"] > 5.0:
@@ -370,8 +387,14 @@ def evaluate(directory: Path) -> dict[str, Any]:
                 failures.append(f"{case['id']}: confirmed rate changes below {required_changes}")
             if case["scenario"] == "seek-change" and summary["seek_completions_min"] < 1:
                 failures.append(f"{case['id']}: seek did not complete")
-        if summary["rss_growth_worst_bytes"] > 16 * 1024 * 1024:
+        if summary["rss_growth_worst_bytes"] is None:
+            failures.append(f"{case['id']}: missing or invalid RSS measurements")
+        elif summary["rss_growth_worst_bytes"] > 16 * 1024 * 1024:
             failures.append(f"{case['id']}: RSS grew more than 16 MiB within a run")
+
+    if case_ids is not None:
+        for case_id in sorted(case_ids - summaries.keys()):
+            failures.append(f"{case_id}: missing case metadata")
 
     performance: dict[str, Any] = {}
     for media_kind in ("av", "audio", "video"):
@@ -476,7 +499,7 @@ def render_markdown(report: dict[str, Any]) -> str:
         "`underflow` 只统计输出层明确报告的 underrun；无设备实时 sink 的调度偏差单独记为",
         "`late_write_count`，不冒充 CoreAudio 硬件 underrun。",
         "发布前仍需在真实 CoreAudio 设备路径补充 underrun 遥测；该限制不改变本报告对 SDK",
-        "时间线、保调变速、A/V 同步和资源门禁的 PASS 结论。",
+        f"时间线、保调变速、A/V 同步和资源门禁的 {report['decision']} 结论。",
         "",
     ])
     return "\n".join(lines)

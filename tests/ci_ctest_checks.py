@@ -6,6 +6,7 @@ import platform
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -81,6 +82,7 @@ def verify_preset_respects_external_environment(presets):
 
         environment = os.environ.copy()
         environment["HOME"] = str(fake_home)
+        environment["USERPROFILE"] = str(fake_home)
         environment["VCPKG_ROOT"] = str(vcpkg_root)
         environment["QT_ROOT"] = str(qt_root)
         result = subprocess.run(
@@ -98,7 +100,7 @@ def verify_preset_respects_external_environment(presets):
         resolved_paths = (source_dir / "build" / "resolved-paths.txt").read_text(
             encoding="utf-8"
         ).splitlines()
-        require(resolved_paths == [str(vcpkg_root), str(qt_root / "lib/cmake/Qt6")],
+        require([Path(path) for path in resolved_paths] == [vcpkg_root, qt_root / "lib/cmake/Qt6"],
                 "project toolchain should preserve externally supplied dependency roots")
 
 
@@ -126,12 +128,13 @@ def verify_build_environment_setup_tool():
 
         environment = os.environ.copy()
         environment["HOME"] = str(fake_home)
+        environment["USERPROFILE"] = str(fake_home)
         environment.pop("VCPKG_ROOT", None)
         environment.pop("QT_ROOT", None)
         environment.pop("VCPKG_DOWNLOADS", None)
         result = subprocess.run(
             [
-                "python3", str(setup_tool),
+                sys.executable, str(setup_tool),
                 "--project-root", str(project_root),
                 "--no-install",
                 "--configure", "debug",
@@ -150,9 +153,9 @@ def verify_build_environment_setup_tool():
         resolved_paths = (project_root / "build" / "resolved-paths.txt").read_text(
             encoding="utf-8"
         ).splitlines()
-        require(resolved_paths == [
-                    str(vcpkg_root.resolve()),
-                    str((qt_root / "lib" / "cmake" / "Qt6").resolve()),
+        require([Path(path) for path in resolved_paths] == [
+                    vcpkg_root.resolve(),
+                    (qt_root / "lib" / "cmake" / "Qt6").resolve(),
                 ],
                 "setup tool should configure with the resolved default dependency roots")
 
@@ -488,8 +491,15 @@ def main():
             "CI diagnostic paths should follow the selected preset")
     require("ilammy/msvc-dev-cmd@v1" in build_job,
             "Windows should initialize the VS 2022 compiler environment")
+    require("PYTHONUTF8: '1'" in build_job and "PYTHONDONTWRITEBYTECODE: '1'" in build_job,
+            "Python checks should use UTF-8 and leave tagged source trees clean")
+    require("*.sh text eol=lf" in read(".gitattributes"),
+            "Git Bash needs LF line endings for packaging scripts on Windows")
     require("patchelf" in build_job,
             "Linux should install its required packaging tool")
+    require("pactl load-module module-null-sink" in build_job and
+            "PLUGINBASED_REQUIRE_AUDIO_DEVICE=1" in build_job,
+            "Linux should exercise the Qt audio backend even on headless runners")
 
     vcpkg_checkout_start = workflow.index("- name: Checkout vcpkg")
     install_qt_start = workflow.index("- name: Install Qt", vcpkg_checkout_start)
@@ -575,7 +585,7 @@ def main():
             "retention-days: 30" in build_job,
             "failure diagnostics should be matrix-specific and retained 30 days")
 
-    require("if: startsWith(github.ref, 'refs/tags/v')" in release_job and
+    require("if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')" in release_job and
             "needs: build_and_package" in release_job,
             "release publication should wait for every tagged matrix job")
     require("permissions:\n      contents: write" in release_job and
@@ -586,6 +596,7 @@ def main():
             "merge-multiple: true" in release_job,
             "release publication should reuse all matrix artifacts")
     require("hashlib.sha256" in release_job and
+            "GH_REPO: ${{ github.repository }}" in release_job and
             "gh release view" in release_job and
             "gh release create" in release_job and
             "--verify-tag" in release_job,

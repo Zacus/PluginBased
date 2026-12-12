@@ -45,7 +45,10 @@
         "plugins/imageformats/libqjpeg.so",
         "plugins/imageformats/libqsvg.so"
       ],
-      "multimedia": ["plugins/multimedia/libgstreamermediaplugin.so"],
+      "multimedia": [
+        "plugins/multimedia/libgstreamermediaplugin.so",
+        "plugins/multimedia/libffmpegmediaplugin.so"
+      ],
       "platformthemes": ["plugins/platformthemes/libqgtk3.so"]
     },
     "windows": {
@@ -68,7 +71,10 @@
         "plugins/imageformats/qjpeg.dll",
         "plugins/imageformats/qsvg.dll"
       ],
-      "multimedia": ["plugins/multimedia/windowsmediaplugin.dll"],
+      "multimedia": [
+        "plugins/multimedia/windowsmediaplugin.dll",
+        "plugins/multimedia/ffmpegmediaplugin.dll"
+      ],
       "styles": ["plugins/styles/qwindowsvistastyle.dll"]
     }
   },

@@ -89,7 +89,7 @@ def fetch_media(args: argparse.Namespace) -> None:
             ]
             print(f"[generate] {case['id']}: {generator['encoder']}/{generator['pixel_format']}")
             try:
-                completed = subprocess.run(command, text=True, capture_output=True)
+                completed = subprocess.run(command, encoding="utf-8", errors="replace", capture_output=True)
             except Exception:
                 temporary_path.unlink(missing_ok=True)
                 raise
@@ -201,7 +201,7 @@ def run_suite(args: argparse.Namespace) -> None:
             output_path = case_dir / (f"warmup-{index + 1:02d}.json" if warmup else f"run-{run_index:02d}.json")
             command = benchmark_command(case_runner, case, media_path, output_path, args.label)
             print(f"[{case['id']}] {'warmup' if warmup else 'run'} {index + 1}/{args.warmups + args.runs}")
-            completed = subprocess.run(command, text=True, capture_output=True)
+            completed = subprocess.run(command, encoding="utf-8", errors="replace", capture_output=True)
             if completed.returncode != 0:
                 sys.stderr.write(completed.stdout)
                 sys.stderr.write(completed.stderr)

@@ -63,7 +63,12 @@ public:
         return snapshot;
     }
 
-    void pause() override { ++pauseCount; }
+    void pause() override
+    {
+        ++pauseCount;
+        if (onPause)
+            onPause();
+    }
     media_sdk::Result<void> resume() override
     {
         ++resumeCount;
@@ -187,6 +192,7 @@ public:
     std::chrono::microseconds lastWritePts { 0 };
     media_sdk::runtime::Generation lastWriteGeneration = 0;
     std::function<void()> onResume;
+    std::function<void()> onPause;
     std::function<void()> onFlush;
     bool failResume = false;
     bool failFlush = false;
@@ -787,6 +793,16 @@ void openFailsAndClosesAudioWhenResumeFails()
     assert(presenter.events == nullptr);
 }
 
+void audioClockRequiresOutput()
+{
+    MockPresenter presenter;
+    media_sdk::runtime::RuntimePlayer player({}, { .videoPresenter = &presenter });
+    const auto result = player.open();
+    assert(!result.ok());
+    assert(result.error().code == media_sdk::MediaErrorCode::InternalStateError);
+    assert(presenter.events == nullptr);
+}
+
 void openRejectsInvalidPlaybackRateBeforeOpeningOutputs()
 {
     MockAudioOutput audio;
@@ -829,6 +845,48 @@ void videoOnlyRateDoesNotRequireTempoProcessor()
     assert(player.setPlaybackRate(0.75, 100ms).ok());
     assert(player.playbackRate() == 0.75);
     assert(player.timeline().generation == 2);
+}
+
+void videoOnlyPlaybackSkipsUnavailableAudioDevice()
+{
+    MockAudioOutput audio;
+    audio.failResume = true;
+    audio.failFlush = true;
+    MockPresenter presenter;
+    MockRuntimeEvents events;
+    media_sdk::runtime::RuntimePlayerConfig config;
+    config.audioClockEnabled = false;
+    auto player = makePlayer(audio, presenter, config, &events);
+
+    assert(player.open().ok());
+    assert(player.enqueueAudio(runtimeAudio(1, 1, 0ms)).status
+           == media_sdk::runtime::RuntimeFramePushStatus::Closed);
+    player.pause();
+    player.seek(100ms);
+    player.resume();
+    assert(player.setPlaybackRate(1.5, 100ms).ok());
+    player.notifyPresenterFailure(media_sdk::runtime::PresentStatus::DeviceLost);
+    assert(events.fallbackRequestCount == 1);
+    const auto timeline = player.timeline();
+    player.completeSeek(timeline.sessionId, timeline.generation);
+    assert(player.enqueueVideo(runtimeVideo(timeline.sessionId, timeline.generation, 100ms)).status
+           == media_sdk::runtime::RuntimeFramePushStatus::Accepted);
+    player.enqueueEndOfStream(timeline.sessionId, timeline.generation);
+    assert(waitUntil([&events] { return events.eofPresentedCount == 1; }));
+    assert(player.diagnostics().videoPresented == 1);
+    assert(player.diagnostics().audioQueueHighWatermark == 0);
+    const auto ended = player.clock();
+    assert(ended.valid && ended.paused);
+    assert(player.clock().position == ended.position);
+    player.seek(200ms);
+    const auto next = player.timeline();
+    discardFramePushResult(player.enqueueVideo(runtimeVideo(next.sessionId, next.generation, 200ms)));
+    assert(waitUntil([&player] { return player.clock().position > 200ms; }));
+    player.stop();
+
+    assert(events.errorCount == 0);
+    assert(audio.openCount == 0 && audio.resumeCount == 0 && audio.writeCount == 0);
+    assert(audio.pauseCount == 0 && audio.flushCount == 0 && audio.closeCount == 0);
 }
 
 void timelineTracksSeekGeneration()
@@ -1655,11 +1713,10 @@ void videoOnlyPlaybackUsesMonotonicClockWhenAudioClockIsDisabled()
 
 void pausedVideoOnlySeekAnchorsClockAtPreview()
 {
-    MockAudioOutput audio;
     MockPresenter presenter;
     media_sdk::runtime::RuntimePlayerConfig config;
     config.audioClockEnabled = false;
-    auto player = makePlayer(audio, presenter, config);
+    media_sdk::runtime::RuntimePlayer player(config, { .videoPresenter = &presenter });
     assert(player.open().ok());
     player.pause();
     player.seek(510ms);
@@ -1919,6 +1976,27 @@ void eofCompletesOnlyAfterAudioAndVideoDrain()
         assert(events.lastEofTimeline.sessionId == 1);
         assert(events.lastEofTimeline.generation == 1);
     }
+}
+
+void lostDeviceDuringDrainDoesNotCompleteEof()
+{
+    MockAudioOutput audio;
+    MockPresenter presenter;
+    MockRuntimeEvents events;
+    auto player = makePlayer(audio, presenter, events);
+    assert(player.open().ok());
+    audio.setQueuedDuration(20ms);
+    discardFramePushResult(player.enqueueAudio(runtimeAudio(1, 1, 10ms)));
+    player.enqueueEndOfStream(1, 1);
+    assert(waitUntil([&audio] { return audio.writeCount == 1; }));
+    {
+        std::lock_guard lock(audio.mutex);
+        audio.snapshot = {};
+    }
+    assert(waitUntil([&events] { return events.errorCount == 1; }));
+    assert(player.diagnostics().audioTempoFailureCount == 0);
+    player.stop();
+    assert(events.eofPresentedCount == 0);
 }
 
 void tempoEofDrainsFilterAndWaitsForAudioDeviceQueue()
@@ -2386,7 +2464,7 @@ void oldGenerationDeviceLostDoesNotInterruptCurrentPlayback()
     assert(presenter.clearCount == 0);
 }
 
-void lateFallbackFlushPreservesNewSeekQueues()
+void lateFallbackPreservesNewSeekQueues(bool blockPause)
 {
     MockAudioOutput audio;
     MockPresenter presenter;
@@ -2396,8 +2474,9 @@ void lateFallbackFlushPreservesNewSeekQueues()
     std::promise<void> entered;
     std::promise<void> release;
     auto released = release.get_future();
-    audio.onFlush = [&] {
-        if (audio.flushCount == 1) {
+    auto& hook = blockPause ? audio.onPause : audio.onFlush;
+    hook = [&] {
+        if ((blockPause ? audio.pauseCount.load() : audio.flushCount.load()) == 1) {
             entered.set_value();
             assert(released.wait_for(2s) == std::future_status::ready);
         }
@@ -2406,11 +2485,20 @@ void lateFallbackFlushPreservesNewSeekQueues()
         player.notifyPresenterFailure(media_sdk::runtime::PresentStatus::DeviceLost);
     });
     assert(entered.get_future().wait_for(1s) == std::future_status::ready);
-    player.seek(500ms);
+    auto seek = std::async(std::launch::async, [&] {
+        player.seek(500ms);
+        return audio.clock().generation;
+    });
+    // The newer timeline supersedes the callback immediately, but must not
+    // accept audio until the delayed device operation is finished.
+    assert(waitUntil([&player] { return player.timeline().generation == 3; }));
+    assert(seek.wait_for(10ms) == std::future_status::timeout);
     release.set_value();
+    assert(seek.get() == 3);
     worker.get();
-    audio.onFlush = {};
+    hook = {};
     assert(player.timeline().generation == 3);
+    assert(audio.clock().generation == player.timeline().generation);
     assert(player.enqueueVideo(runtimeVideo(1, 3, 500ms)).status
            == media_sdk::runtime::RuntimeFramePushStatus::Accepted);
     assert(player.enqueueAudio(runtimeAudio(1, 3, 500ms)).status
@@ -2528,14 +2616,17 @@ void fallbackSeekCompletionResumesAudioAndVideoScheduling()
 
 int main()
 {
-    lateFallbackFlushPreservesNewSeekQueues();
+    lateFallbackPreservesNewSeekQueues(false);
+    lateFallbackPreservesNewSeekQueues(true);
     runtimePlayerConfigKeepsLegacyPositionalAudioClockField();
     runtimeSyncConfigKeepsLegacyPositionalMaxDropField();
     openStartsNewSessionAndResetsQueues();
     openFailsAndClosesAudioWhenResumeFails();
+    audioClockRequiresOutput();
     openRejectsInvalidPlaybackRateBeforeOpeningOutputs();
     openRejectsNonOneAudioRateWithoutTempoProcessor();
     videoOnlyRateDoesNotRequireTempoProcessor();
+    videoOnlyPlaybackSkipsUnavailableAudioDevice();
     timelineTracksSeekGeneration();
     playbackRateChangeRebuildsRuntimeGeneration();
     playbackRateChangeValidationLeavesRuntimeTimelineUntouched();
@@ -2580,6 +2671,7 @@ int main()
     earlyPresenterFailureBeforeTrackStillRequestsFallback();
     presenterBackpressureSeekCancelsWaitingOldGenerationFrame();
     eofCompletesOnlyAfterAudioAndVideoDrain();
+    lostDeviceDuringDrainDoesNotCompleteEof();
     tempoEofDrainsFilterAndWaitsForAudioDeviceQueue();
     tempoDrainFailureReportsErrorWithoutCompletingEof();
     eofBackpressureIsReportedInDiagnostics();

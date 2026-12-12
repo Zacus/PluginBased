@@ -1,3 +1,5 @@
+#include "BenchmarkMain.h"
+
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
@@ -70,7 +72,7 @@ std::optional<Options> parseOptions(int argc, char** argv)
         if (argument == "--output") {
             const auto value = nextValue(i, argc, argv);
             if (!value) return std::nullopt;
-            options.output = *value;
+            options.output = media_benchmark::pathFromUtf8(*value);
         } else if (argument == "--codec") {
             const auto value = nextValue(i, argc, argv);
             if (!value) return std::nullopt;
@@ -226,7 +228,7 @@ int drainPackets(AVCodecContext* codecContext,
 
 } // namespace
 
-int main(int argc, char** argv)
+int media_benchmark::run(int argc, char** argv)
 {
     const auto options = parseOptions(argc, argv);
     if (!options) {
@@ -245,10 +247,12 @@ int main(int argc, char** argv)
         return 1;
     }
 
-    std::filesystem::create_directories(options->output.parent_path());
+    if (options->output.has_parent_path())
+        std::filesystem::create_directories(options->output.parent_path());
+    const auto outputPath = pathToUtf8(options->output);
     AVFormatContext* rawFormatContext = nullptr;
     int result = avformat_alloc_output_context2(
-        &rawFormatContext, nullptr, nullptr, options->output.string().c_str());
+        &rawFormatContext, nullptr, nullptr, outputPath.c_str());
     if (result < 0 || !rawFormatContext) {
         std::cerr << "Cannot create output context: " << avError(result) << '\n';
         return 1;
@@ -304,7 +308,7 @@ int main(int argc, char** argv)
     }
 
     if (!(formatContext->oformat->flags & AVFMT_NOFILE)) {
-        result = avio_open(&formatContext->pb, options->output.string().c_str(), AVIO_FLAG_WRITE);
+        result = avio_open(&formatContext->pb, outputPath.c_str(), AVIO_FLAG_WRITE);
         if (result < 0) {
             std::cerr << "Cannot open output file: " << avError(result) << '\n';
             return 1;
@@ -363,7 +367,7 @@ int main(int argc, char** argv)
         return 1;
     }
 
-    std::cout << "Generated " << options->output << " using " << codec->name
+    std::cout << "Generated " << outputPath << " using " << codec->name
               << " (" << options->width << 'x' << options->height << '@' << options->fps
               << ", " << frameCount << " frames)\n";
     return 0;

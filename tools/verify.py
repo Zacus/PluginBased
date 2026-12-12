@@ -9,7 +9,7 @@ verify.py — 发布包完整性验证
 
 用法：
   python3 tools/verify.py --stage-dir /path/to/staging
-  python3 tools/verify.py --stage-dir PluginBasedApp.app --platform macos
+  python3 tools/verify.py --stage-dir PluginBasedApp.app
 """
 
 from __future__ import annotations
@@ -39,18 +39,32 @@ SYSTEM = platform.system()
 SYSTEM_LIB_PREFIXES = {
     "Darwin": ["/System/", "/usr/lib/", "/usr/local/lib/libSystem"],
     "Linux":  ["/lib/", "/lib64/", "/usr/lib/", "/usr/lib64/"],
-    "Windows": ["C:\\Windows\\System32\\", "C:\\Windows\\SysWOW64\\"],
 }
 
+# Keep this list independent of the build machine's installed redistributables.
+# In particular, MSVC and Qt runtime DLLs must still be found in the package.
 WINDOWS_SYSTEM_DLLS = {
-    "advapi32.dll", "bcrypt.dll", "cfgmgr32.dll", "comdlg32.dll",
-    "crypt32.dll", "d3d11.dll", "dwmapi.dll", "dxgi.dll", "gdi32.dll",
-    "imm32.dll", "iphlpapi.dll", "kernel32.dll", "mpr.dll", "netapi32.dll",
+    "advapi32.dll", "avrt.dll", "bcrypt.dll", "cabinet.dll", "cfgmgr32.dll",
+    "combase.dll", "comctl32.dll", "comdlg32.dll", "crypt32.dll", "cryptui.dll",
+    "d2d1.dll", "d3d9.dll", "d3d11.dll", "d3d12.dll", "d3dcompiler_47.dll",
+    "dbghelp.dll", "dcomp.dll", "dnsapi.dll", "dsound.dll", "dwmapi.dll",
+    "dwrite.dll", "dxgi.dll", "dxva2.dll", "evr.dll", "gdi32.dll", "hid.dll",
+    "imm32.dll", "iphlpapi.dll", "kernel32.dll", "kernelbase.dll", "ksuser.dll",
+    "mf.dll", "mfplat.dll", "mfreadwrite.dll", "mmdevapi.dll", "mpr.dll",
+    "msimg32.dll", "msvcrt.dll", "ncrypt.dll", "netapi32.dll", "normaliz.dll",
     "ntdll.dll", "ole32.dll", "oleaut32.dll", "opengl32.dll", "powrprof.dll",
     "propsys.dll", "psapi.dll", "rpcrt4.dll", "secur32.dll", "setupapi.dll",
-    "shell32.dll", "shlwapi.dll", "user32.dll", "userenv.dll", "uxtheme.dll",
-    "version.dll", "winhttp.dll", "winmm.dll", "winspool.drv", "ws2_32.dll",
+    "shcore.dll", "shell32.dll", "shlwapi.dll", "ucrtbase.dll",
+    "urlmon.dll", "user32.dll", "userenv.dll", "usp10.dll", "uxtheme.dll",
+    "version.dll", "windowscodecs.dll", "winhttp.dll", "wininet.dll", "winmm.dll",
+    "winspool.drv", "wintrust.dll", "winusb.dll", "wldap32.dll", "ws2_32.dll",
+    "wtsapi32.dll",
 }
+
+
+def is_windows_system_dependency(dependency: str) -> bool:
+    name = Path(dependency.replace("\\", "/")).name.casefold()
+    return name in WINDOWS_SYSTEM_DLLS or name.startswith(("api-ms-win-", "ext-ms-win-"))
 
 
 def get_direct_deps(binary: Path) -> list[str]:
@@ -65,11 +79,8 @@ def get_direct_deps(binary: Path) -> list[str]:
     return []
 
 def _deps_macos(binary: Path) -> list[str]:
-    try:
-        out = subprocess.check_output(["otool", "-L", str(binary)],
-                                       stderr=subprocess.DEVNULL, text=True)
-    except (subprocess.CalledProcessError, FileNotFoundError):
-        return []
+    out = subprocess.check_output(["otool", "-L", str(binary)],
+                                  stderr=subprocess.PIPE, text=True, errors="replace")
     return parse_otool_dependencies(out)
 
 
@@ -85,30 +96,31 @@ def parse_otool_dependencies(output: str) -> list[str]:
     return dependencies
 
 def _deps_linux(binary: Path) -> list[str]:
-    try:
-        out = subprocess.check_output(["ldd", str(binary)],
-                                       stderr=subprocess.DEVNULL, text=True)
-    except (subprocess.CalledProcessError, FileNotFoundError):
-        return []
-    result = []
-    for line in out.splitlines():
-        unresolved = re.search(r"^(\S+)\s+=>\s+not found$", line.strip())
-        resolved = re.search(r"=> (.+?) \(", line)
-        if unresolved:
-            result.append(unresolved.group(1))
-        elif resolved:
-            result.append(resolved.group(1).strip())
-        elif "=>" not in line and line.strip().endswith(")"):
-            # 直接依赖（无 =>）
-            result.append(line.strip().split()[0])
-    return result
+    out = subprocess.check_output(["ldd", str(binary)],
+                                  stderr=subprocess.PIPE, text=True, errors="replace")
+    return parse_ldd_dependencies(out)
+
+
+def parse_ldd_dependencies(output: str) -> list[str]:
+    """Keep unresolved names and absolute paths, including spaces in directory names."""
+    dependencies = []
+    for raw_line in output.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("linux-vdso"):
+            continue
+        name, separator, location = line.partition(" => ")
+        if separator and location.strip() == "not found":
+            dependencies.append(name.strip())
+            continue
+        resolved = re.match(r"(.+)\s+\(0x[0-9a-fA-F]+\)$", location.strip() if separator else line)
+        if resolved:
+            dependencies.append(resolved.group(1).strip())
+    return dependencies
+
 
 def _deps_windows(binary: Path) -> list[str]:
-    try:
-        out = subprocess.check_output(["dumpbin", "/dependents", str(binary)],
-                                       stderr=subprocess.DEVNULL, text=True)
-    except (subprocess.CalledProcessError, FileNotFoundError):
-        return []
+    out = subprocess.check_output(["dumpbin", "/dependents", str(binary)],
+                                  stderr=subprocess.PIPE, text=True, errors="replace")
     result = []
     for line in out.splitlines():
         line = line.strip()
@@ -131,11 +143,7 @@ def is_system_lib(dep: str) -> bool:
     if "linux-vdso" in dep or "ld-linux" in dep:
         return True
     if sys_name == "Windows":
-        name = Path(dep.replace("\\", "/")).name.casefold()
-        if (name in WINDOWS_SYSTEM_DLLS
-                or name.startswith("api-ms-win-")
-                or name.startswith("ext-ms-win-")):
-            return True
+        return is_windows_system_dependency(dep)
     return False
 
 
@@ -160,7 +168,7 @@ def scan_bundle(stage_dir: Path) -> tuple[list[str], int]:
         if sys_name == "Darwin":
             is_binary = f.suffix in {".so", ".dylib"} or os.access(f, os.X_OK)
         elif sys_name == "Linux":
-            is_binary = ".so" in f.name or os.access(f, os.X_OK)
+            is_binary = ".so" in f.name or f.name == "PluginBasedApp"
         elif sys_name == "Windows":
             is_binary = f.suffix.casefold() in {".dll", ".exe"}
         if is_binary:
@@ -172,8 +180,13 @@ def scan_bundle(stage_dir: Path) -> tuple[list[str], int]:
     issues: list[str] = []
     checked = 0
 
+    windows_dlls = {f.name.casefold() for f in bundle_binaries if f.parent == stage_dir}
     for binary in bundle_binaries:
-        deps = get_direct_deps(binary)
+        try:
+            deps = get_direct_deps(binary)
+        except (OSError, subprocess.CalledProcessError) as error:
+            issues.append(f"  依赖检查失败: {binary.relative_to(stage_dir)} ({error})")
+            continue
         if not deps:
             continue
         checked += 1
@@ -196,15 +209,13 @@ def scan_bundle(stage_dir: Path) -> tuple[list[str], int]:
                             f"    → {dep}"
                         )
                     continue
-                if dep_name.casefold() not in bundle_files:
-                    issues.append(
-                        f"  缺失: {binary.relative_to(stage_dir)}\n"
-                        f"    → {dep}  (包内未找到 {dep_name})"
-                    )
+                # A bare SONAME here means ldd could not resolve it with the
+                # packaged RPATH. A namesake elsewhere cannot satisfy the loader.
+                issues.append(f"  未解析依赖: {binary.relative_to(stage_dir)} → {dep}")
                 continue
 
             if sys_name == "Windows":
-                if dep_name.casefold() not in bundle_files:
+                if dep_name.casefold() not in windows_dlls:
                     issues.append(
                         f"  缺失: {binary.relative_to(stage_dir)}\n"
                         f"    → {dep}  (包内未找到 {dep_name})"
@@ -226,6 +237,8 @@ def scan_bundle(stage_dir: Path) -> tuple[list[str], int]:
                 f"    → {dep}"
             )
 
+    if not checked:
+        issues.append("  没有成功解析任何二进制依赖")
     return issues, checked
 
 
@@ -245,6 +258,27 @@ def scan_runtime_resources(stage_dir: Path) -> list[str]:
         theme_dir = runtime_root / "themes"
 
     issues: list[str] = []
+    # Platform and multimedia backends are loaded dynamically, so neither
+    # ldd nor dumpbin will report their absence from the package.
+    if (stage_dir / "Contents").is_dir():
+        executable = runtime_root / "MacOS/PluginBasedApp"
+        gui = "libqcocoa.dylib"
+        backends = ("libdarwinmediaplugin.dylib", "libffmpegmediaplugin.dylib")
+    elif (stage_dir / "bin").is_dir():
+        executable = runtime_root / "PluginBasedApp"
+        gui = "libqxcb.so"
+        backends = ("libgstreamermediaplugin.so", "libffmpegmediaplugin.so")
+    else:
+        executable = runtime_root / "PluginBasedApp.exe"
+        gui = "qwindows.dll"
+        backends = ("windowsmediaplugin.dll", "ffmpegmediaplugin.dll")
+    if not executable.is_file():
+        issues.append(f"  缺失主程序: {executable.relative_to(stage_dir)}")
+    if not (plugin_dir / "platforms" / gui).is_file():
+        issues.append(f"  缺失 Qt 平台插件: platforms/{gui}")
+    if not any((plugin_dir / "multimedia" / name).is_file() for name in backends):
+        issues.append(f"  缺失 Qt multimedia 插件: {' 或 '.join(backends)}")
+
     manifest = runtime_root / "plugins.json"
     if not manifest.is_file():
         return [f"  缺失运行时插件清单: {manifest.relative_to(stage_dir)}"]

@@ -1,3 +1,5 @@
+#include "BenchmarkMain.h"
+#include "BenchmarkProcessStats.h"
 #include "media_sdk/Player.h"
 
 #include <algorithm>
@@ -16,8 +18,6 @@
 #include <sstream>
 #include <string>
 #include <string_view>
-#include <sys/resource.h>
-#include <sys/utsname.h>
 #include <utility>
 
 namespace {
@@ -93,11 +93,11 @@ std::optional<Options> parseOptions(int argc, char** argv)
         if (argument == "--input") {
             const auto value = argumentValue(i, argc, argv);
             if (!value) return std::nullopt;
-            options.input = *value;
+            options.input = media_benchmark::pathFromUtf8(*value);
         } else if (argument == "--output") {
             const auto value = argumentValue(i, argc, argv);
             if (!value) return std::nullopt;
-            options.output = *value;
+            options.output = media_benchmark::pathFromUtf8(*value);
         } else if (argument == "--label") {
             const auto value = argumentValue(i, argc, argv);
             if (!value) return std::nullopt;
@@ -151,28 +151,6 @@ std::string pixelFormatName(media_sdk::PixelFormat format)
     case media_sdk::PixelFormat::Unknown: return "unknown";
     }
     return "unknown";
-}
-
-double timevalSeconds(const timeval& value)
-{
-    return static_cast<double>(value.tv_sec) + static_cast<double>(value.tv_usec) / 1'000'000.0;
-}
-
-std::uint64_t maxRssBytes(const rusage& usage)
-{
-#if defined(__APPLE__)
-    return static_cast<std::uint64_t>(usage.ru_maxrss);
-#else
-    return static_cast<std::uint64_t>(usage.ru_maxrss) * 1024ULL;
-#endif
-}
-
-std::string systemName()
-{
-    utsname info {};
-    if (uname(&info) != 0)
-        return "unknown";
-    return std::string(info.sysname) + " " + info.release + " " + info.machine;
 }
 
 class BenchmarkSink final : public media_sdk::IEventSink, public media_sdk::IDecodeFrameSink {
@@ -341,7 +319,7 @@ void writeDecoderPoolSnapshot(std::ostream& output,
 
 } // namespace
 
-int main(int argc, char** argv)
+int media_benchmark::run(int argc, char** argv)
 {
     const auto options = parseOptions(argc, argv);
     if (!options.has_value()) {
@@ -352,12 +330,11 @@ int main(int argc, char** argv)
         return 2;
     }
     if (!std::filesystem::is_regular_file(options->input)) {
-        std::cerr << "Input is not a regular file: " << options->input << '\n';
+        std::cerr << "Input is not a regular file: " << pathToUtf8(options->input) << '\n';
         return 2;
     }
 
-    rusage usageBefore {};
-    getrusage(RUSAGE_SELF, &usageBefore);
+    const auto usageBefore = media_benchmark::processStats();
     const auto started = std::chrono::steady_clock::now();
 
     BenchmarkSink sink(options->holdVideoFrames, options->maxVideoFrames);
@@ -430,20 +407,24 @@ int main(int argc, char** argv)
     };
 #endif
     const auto elapsed = std::chrono::steady_clock::now() - started;
-    rusage usageAfter {};
-    getrusage(RUSAGE_SELF, &usageAfter);
+    const auto usageAfter = media_benchmark::processStats();
     const auto snapshot = sink.snapshot();
 
-    std::filesystem::create_directories(options->output.parent_path());
+    if (!usageBefore || !usageAfter) {
+        std::cerr << "Cannot read process CPU time or peak memory usage\n";
+        return 1;
+    }
+    const auto userMs = usageAfter->userCpuMs - usageBefore->userCpuMs;
+    const auto systemMs = usageAfter->systemCpuMs - usageBefore->systemCpuMs;
+    if (options->output.has_parent_path())
+        std::filesystem::create_directories(options->output.parent_path());
     std::ofstream output(options->output);
     if (!output) {
-        std::cerr << "Cannot open output: " << options->output << '\n';
+        std::cerr << "Cannot open output: " << pathToUtf8(options->output) << '\n';
         return 1;
     }
 
     const auto wallMs = std::chrono::duration<double, std::milli>(elapsed).count();
-    const auto userSeconds = timevalSeconds(usageAfter.ru_utime) - timevalSeconds(usageBefore.ru_utime);
-    const auto systemSeconds = timevalSeconds(usageAfter.ru_stime) - timevalSeconds(usageBefore.ru_stime);
     const auto normalizeAverageUs = snapshot.reportedVideoFrames > 0
         ? static_cast<double>(snapshot.normalizeWeightedUs
                               / static_cast<long double>(snapshot.reportedVideoFrames))
@@ -453,8 +434,8 @@ int main(int argc, char** argv)
            << "{\n"
            << "  \"schema_version\": 1,\n"
            << "  \"label\": \"" << jsonEscape(options->label) << "\",\n"
-           << "  \"input\": \"" << jsonEscape(std::filesystem::absolute(options->input).string()) << "\",\n"
-           << "  \"system\": \"" << jsonEscape(systemName()) << "\",\n"
+           << "  \"input\": \"" << jsonEscape(pathToUtf8(std::filesystem::absolute(options->input))) << "\",\n"
+           << "  \"system\": \"" << jsonEscape(media_benchmark::systemName()) << "\",\n"
            << "  \"hardware_decode\": " << (options->hardwareDecode ? "true" : "false") << ",\n"
            << "  \"decoder_buffer_pool_enabled\": "
            << (options->decoderBufferPool ? "true" : "false") << ",\n"
@@ -487,9 +468,9 @@ int main(int argc, char** argv)
     }
     output << "},\n"
            << "  \"timing\": {\"wall_ms\":" << wallMs
-           << ",\"user_cpu_ms\":" << userSeconds * 1000.0
-           << ",\"system_cpu_ms\":" << systemSeconds * 1000.0
-           << ",\"max_rss_bytes\":" << maxRssBytes(usageAfter) << "},\n"
+           << ",\"user_cpu_ms\":" << userMs
+           << ",\"system_cpu_ms\":" << systemMs
+           << ",\"max_rss_bytes\":" << usageAfter->maxRssBytes << "},\n"
            << "  \"decode_report\": {\"count\":" << snapshot.reportCount
            << ",\"reported_video_frames\":" << snapshot.reportedVideoFrames
            << ",\"normalize_average_us\":" << normalizeAverageUs

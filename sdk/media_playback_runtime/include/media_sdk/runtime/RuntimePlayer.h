@@ -34,6 +34,7 @@ struct RuntimePlayerConfig {
     RuntimeAudioControls audioControls {};
     VideoOutputPolicy outputPolicy = VideoOutputPolicy::PreferNative;
     RuntimeSyncConfig syncConfig {};
+    // False for video-only media. No audio device or audio worker is needed.
     bool audioClockEnabled = true;
     std::chrono::microseconds maxSeekAudioGapFill { std::chrono::milliseconds(2000) };
     double playbackRate = kDefaultPlaybackRate;

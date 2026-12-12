@@ -10,6 +10,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     find_package(PkgConfig REQUIRED)
     pkg_check_modules(AVFORMAT REQUIRED IMPORTED_TARGET libavformat)
     pkg_check_modules(AVCODEC REQUIRED IMPORTED_TARGET libavcodec)
+    pkg_check_modules(AVFILTER REQUIRED IMPORTED_TARGET libavfilter)
     pkg_check_modules(AVUTIL REQUIRED IMPORTED_TARGET libavutil)
     pkg_check_modules(SWSCALE REQUIRED IMPORTED_TARGET libswscale)
     pkg_check_modules(SWRESAMPLE REQUIRED IMPORTED_TARGET libswresample)
@@ -18,6 +19,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
         foreach(_ffmpeg_target
                 PkgConfig::AVFORMAT
                 PkgConfig::AVCODEC
+                PkgConfig::AVFILTER
                 PkgConfig::AVUTIL
                 PkgConfig::SWSCALE
                 PkgConfig::SWRESAMPLE)
@@ -33,16 +35,40 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
         PkgConfig::SWSCALE
         PkgConfig::SWRESAMPLE
     )
+    add_library(FFmpeg::avfilter INTERFACE IMPORTED)
+    target_link_libraries(FFmpeg::avfilter INTERFACE PkgConfig::AVFILTER PkgConfig::AVUTIL)
 
     set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
     add_subdirectory("${PLUGINBASED_SOURCE_DIR}/sdk/media_core"
                      "${CMAKE_BINARY_DIR}/media_core")
     add_subdirectory("${PLUGINBASED_SOURCE_DIR}/sdk/media_playback_runtime"
                      "${CMAKE_BINARY_DIR}/media_playback_runtime")
+    add_subdirectory("${PLUGINBASED_SOURCE_DIR}/sdk/media_audio_ffmpeg"
+                     "${CMAKE_BINARY_DIR}/media_audio_ffmpeg")
     add_subdirectory("${PLUGINBASED_SOURCE_DIR}/sdk/media_playback_session"
                      "${CMAKE_BINARY_DIR}/media_playback_session")
 else()
     set(PLUGINBASED_SOURCE_DIR "${CMAKE_SOURCE_DIR}")
+endif()
+
+add_library(MediaSdkBenchmarkSupport OBJECT
+    BenchmarkMain.cpp
+    BenchmarkMain.h
+    BenchmarkProcessStats.cpp
+    BenchmarkProcessStats.h
+)
+target_compile_features(MediaSdkBenchmarkSupport PUBLIC cxx_std_20)
+set_target_properties(MediaSdkBenchmarkSupport PROPERTIES
+    CXX_EXTENSIONS OFF
+    AUTOMOC OFF
+    AUTOUIC OFF
+    AUTORCC OFF
+)
+if(WIN32)
+    target_link_libraries(MediaSdkBenchmarkSupport PUBLIC psapi)
+    if(MINGW)
+        target_link_options(MediaSdkBenchmarkSupport INTERFACE -municode)
+    endif()
 endif()
 
 add_executable(MediaSdkVideoBenchmark
@@ -55,7 +81,7 @@ set_target_properties(MediaSdkVideoBenchmark PROPERTIES
     AUTOUIC OFF
     AUTORCC OFF
 )
-target_link_libraries(MediaSdkVideoBenchmark PRIVATE media_sdk_core)
+target_link_libraries(MediaSdkVideoBenchmark PRIVATE media_sdk_core MediaSdkBenchmarkSupport)
 
 if(EXISTS "${PLUGINBASED_SOURCE_DIR}/sdk/media_core/include/media_sdk/Diagnostics.h")
     target_compile_definitions(MediaSdkVideoBenchmark PRIVATE
@@ -75,6 +101,7 @@ set_target_properties(MediaSdkRealtimeVideoBenchmark PROPERTIES
 target_link_libraries(MediaSdkRealtimeVideoBenchmark PRIVATE
     media_sdk_playback_session
     media_sdk::audio_ffmpeg
+    MediaSdkBenchmarkSupport
 )
 if(EXISTS "${PLUGINBASED_SOURCE_DIR}/sdk/media_core/include/media_sdk/Diagnostics.h")
     target_compile_definitions(MediaSdkRealtimeVideoBenchmark PRIVATE
@@ -93,7 +120,7 @@ set_target_properties(MediaSdkGetBuffer2Benchmark PROPERTIES
     AUTOUIC OFF
     AUTORCC OFF
 )
-target_link_libraries(MediaSdkGetBuffer2Benchmark PRIVATE FFmpeg::all)
+target_link_libraries(MediaSdkGetBuffer2Benchmark PRIVATE FFmpeg::all MediaSdkBenchmarkSupport)
 
 if(BUILD_TESTING)
     add_executable(MediaSdkExperimentalDecoderBufferPoolTest
@@ -125,4 +152,15 @@ set_target_properties(MediaSdkBenchmarkMediaGenerator PROPERTIES
     AUTOUIC OFF
     AUTORCC OFF
 )
-target_link_libraries(MediaSdkBenchmarkMediaGenerator PRIVATE FFmpeg::all)
+target_link_libraries(MediaSdkBenchmarkMediaGenerator PRIVATE FFmpeg::all MediaSdkBenchmarkSupport)
+
+if(BUILD_TESTING)
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    add_test(NAME video_benchmark_native_checks
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tests/video_benchmark_native_checks.py"
+            $<TARGET_FILE:MediaSdkBenchmarkMediaGenerator>
+            $<TARGET_FILE:MediaSdkVideoBenchmark>
+            $<TARGET_FILE:MediaSdkGetBuffer2Benchmark>
+            $<TARGET_FILE:MediaSdkRealtimeVideoBenchmark>
+    )
+endif()

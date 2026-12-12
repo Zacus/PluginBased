@@ -39,7 +39,8 @@ def load_deploy_module():
     if spec is None or spec.loader is None:
         raise RuntimeError(f"cannot load {DEPLOY_PATH}")
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    with mock.patch.object(sys, "path", [str(DEPLOY_PATH.parent), *sys.path]):
+        spec.loader.exec_module(module)
     return module
 
 
@@ -63,23 +64,47 @@ def load_setup_module():
 
 def write(path: Path, contents: str = "fixture") -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(contents, encoding="utf-8")
+    # Git Bash reads these fixtures as shell scripts and CMake caches.
+    with path.open("w", encoding="utf-8", newline="\n") as stream:
+        stream.write(contents)
 
 
 def make_package_fixture(root: Path) -> Path:
     script = root / "package.sh"
-    shutil.copy2(PACKAGE_SCRIPT, script)
+    write(script, PACKAGE_SCRIPT.read_text(encoding="utf-8"))
     write(root / "tools" / "package.json", "{}\n")
     return script
 
 
 def package_environment(fake_bin=None):
     environment = os.environ.copy()
+    environment["PYTHONUTF8"] = "1"
     if fake_bin:
         environment["PATH"] = f"{fake_bin}{os.pathsep}{environment['PATH']}"
     environment.pop("QT_DIR", None)
     environment.pop("QT_ROOT", None)
     return environment
+
+
+def run_package_script(script: Path, *args, environment=None):
+    bash = "bash"
+    if os.name == "nt":
+        # Prefer Git Bash over the Windows Subsystem for Linux launcher.
+        git = shutil.which("git")
+        if git:
+            git_bash = Path(git).parent.parent / "bin" / "bash.exe"
+            if git_bash.is_file():
+                bash = str(git_bash)
+    return subprocess.run(
+        [bash, bash_path(script), *args], cwd=script.parent,
+        encoding="utf-8", capture_output=True,
+        env=environment or package_environment())
+
+
+def bash_path(path: Path) -> str:
+    if os.name == "nt":
+        return f"/{path.drive[0].lower()}{path.as_posix()[2:]}"
+    return str(path)
 
 
 def make_fake_cmake(root: Path):
@@ -113,16 +138,14 @@ def test_package_script_uses_release_preset_by_default() -> None:
         script = make_package_fixture(root)
         fake_bin, log = make_fake_cmake(root)
         environment = package_environment(fake_bin)
-        environment["PACKAGE_TEST_CMAKE_LOG"] = str(log)
+        environment["PACKAGE_TEST_CMAKE_LOG"] = log.as_posix()
         write(root / "build-release" / "_deps" / "stale-subbuild" / "CMakeCache.txt")
 
-        result = subprocess.run(
-            [str(script), "--build-only"], cwd=root,
-            text=True, capture_output=True, env=environment)
+        result = run_package_script(script, "--build-only", environment=environment)
 
         assert result.returncode == 0, result.stderr
         calls = log.read_text(encoding="utf-8").splitlines()
-        assert calls[0] == f"-E remove_directory {root / 'build-release'}"
+        assert calls[0] == f"-E remove_directory {bash_path(root / 'build-release')}"
         assert calls[1] == "--preset release --fresh"
         assert calls[2].startswith("--build --preset release --parallel ")
         assert not (root / "build-release" / "_deps" / "stale-subbuild").exists()
@@ -148,9 +171,7 @@ def test_package_script_rejects_stale_generator_when_skipping_build() -> None:
             "",
         ]))
 
-        result = subprocess.run(
-            [str(script), "--skip-build"], cwd=root,
-            text=True, capture_output=True, env=package_environment())
+        result = run_package_script(script, "--skip-build")
 
         assert result.returncode != 0
         assert "Ninja" in result.stderr
@@ -163,9 +184,7 @@ def test_package_script_rejects_debug_cache_when_skipping_build() -> None:
         write(root / "build-release" / "CMakeCache.txt",
               "CMAKE_BUILD_TYPE:STRING=Debug\n")
 
-        result = subprocess.run(
-            [str(script), "--skip-build"], cwd=root,
-            text=True, capture_output=True, env=package_environment())
+        result = run_package_script(script, "--skip-build")
 
         assert result.returncode != 0
         assert "Release" in result.stderr
@@ -180,37 +199,52 @@ def test_package_script_keeps_custom_multiconfig_build_support() -> None:
               "CMAKE_CONFIGURATION_TYPES:STRING=Debug;Release\n")
         fake_bin, log = make_fake_cmake(root)
         environment = package_environment(fake_bin)
-        environment["PACKAGE_TEST_CMAKE_LOG"] = str(log)
+        environment["PACKAGE_TEST_CMAKE_LOG"] = log.as_posix()
 
-        result = subprocess.run(
-            [str(script), "--build-only", str(custom)], cwd=root,
-            text=True, capture_output=True, env=environment)
+        result = run_package_script(
+            script, "--build-only", bash_path(custom), environment=environment)
 
         assert result.returncode == 0, result.stderr
         call = log.read_text(encoding="utf-8").strip()
-        assert call.startswith(f"--build {custom} --config Release --parallel ")
+        assert call.startswith(f"--build {bash_path(custom)} --config Release --parallel ")
 
 
 def test_package_script_uses_cached_qt_root_for_deployment() -> None:
     with tempfile.TemporaryDirectory() as temporary:
         root = Path(temporary)
         script = make_package_fixture(root)
+        qt_root = root / "Qt" / "6.8.3" / "kit"
         write(root / "build-release" / "CMakeCache.txt", "\n".join([
             "CMAKE_BUILD_TYPE:STRING=Release",
             "CMAKE_GENERATOR:INTERNAL=Ninja",
-            f"CMAKE_TOOLCHAIN_FILE:FILEPATH={root}/cmake/PluginBasedToolchain.cmake",
-            "PLUGINBASED_QT_ROOT:PATH=/opt/Qt/6.8.3/macos",
+            f"CMAKE_TOOLCHAIN_FILE:FILEPATH={root.as_posix()}/cmake/PluginBasedToolchain.cmake",
+            f"PLUGINBASED_QT_ROOT:PATH={qt_root.as_posix()}",
             "",
         ]))
         write(root / "tools" / "deploy.py",
               "import sys\nprint('\\n'.join(sys.argv[1:]))\n")
-        result = subprocess.run(
-            [str(script), "--skip-build", "--no-verify"], cwd=root,
-            text=True, capture_output=True, env=package_environment())
+        result = run_package_script(script, "--skip-build", "--no-verify")
 
         assert result.returncode == 0, result.stderr
-        assert "--qt-dir\n/opt/Qt/6.8.3/macos" in result.stdout
+        assert f"--qt-dir\n{qt_root.as_posix()}" in result.stdout
         assert "--skip-verify" in result.stdout
+
+        # A Windows app execution alias can exist without a working python3.
+        fake_bin = root / "fake-bin"
+        write(fake_bin / "python3", "#!/usr/bin/env bash\nexit 127\n")
+        write(fake_bin / "python", """#!/usr/bin/env bash
+echo "using python fallback"
+exec "$PACKAGE_TEST_PYTHON" "$@"
+""")
+        for name in ("python3", "python"):
+            (fake_bin / name).chmod(0o755)
+        environment = package_environment(fake_bin)
+        environment["PACKAGE_TEST_PYTHON"] = Path(sys.executable).as_posix()
+        result = run_package_script(
+            script, "--skip-build", "--no-verify", environment=environment)
+        assert result.returncode == 0, result.stderr
+        assert "using python fallback" in result.stdout
+        assert f"--qt-dir\n{qt_root.as_posix()}" in result.stdout
 
 
 def test_package_script_normalizes_windows_style_cached_paths() -> None:
@@ -238,15 +272,15 @@ printf '%s\\n' "$value" | tr '\\\\' '/'
         ]))
         write(root / "tools" / "deploy.py",
               "import sys\nprint('\\n'.join(sys.argv[1:]))\n")
-        environment = package_environment(fake_bin)
+        # Use the real cygpath on Windows to handle drive letters as well.
+        environment = package_environment(None if os.name == "nt" else fake_bin)
         environment["QT_ROOT"] = windows_qt_root
 
-        result = subprocess.run(
-            [str(script), "--skip-build", "--no-verify"], cwd=root,
-            text=True, capture_output=True, env=environment)
+        result = run_package_script(
+            script, "--skip-build", "--no-verify", environment=environment)
 
         assert result.returncode == 0, result.stderr
-        assert f"--qt-dir\n{qt_root}" in result.stdout
+        assert f"--qt-dir\n{qt_root.as_posix()}" in result.stdout
 
 
 def test_qt_install_paths_use_build_qt_instead_of_path(deploy) -> None:
@@ -258,21 +292,19 @@ def test_qt_install_paths_use_build_qt_instead_of_path(deploy) -> None:
         write(build / "CMakeCache.txt",
               f"PLUGINBASED_QT_ROOT:PATH={official_qt}\n")
 
+        qtpaths_name = "qtpaths.exe" if os.name == "nt" else "qtpaths"
         for qt_root in (official_qt, path_qt):
-            qtpaths = qt_root / "bin" / "qtpaths"
-            write(qtpaths, "#!/usr/bin/env bash\n" + "\n".join([
-                f"echo 'QT_INSTALL_PREFIX:{qt_root}'",
-                f"echo 'QT_INSTALL_PLUGINS:{qt_root}/plugins'",
-                f"echo 'QT_INSTALL_QML:{qt_root}/qml'",
-                f"echo 'QT_INSTALL_LIBS:{qt_root}/lib'",
-                "",
-            ]))
+            qtpaths = qt_root / "bin" / qtpaths_name
+            write(qtpaths)
             qtpaths.chmod(0o755)
 
         with mock.patch.dict(os.environ, {
-                "PATH": f"{path_qt / 'bin'}{os.pathsep}{os.environ['PATH']}"}):
+                "PATH": f"{path_qt / 'bin'}{os.pathsep}{os.environ['PATH']}"}), \
+             mock.patch.object(deploy, "run", return_value=subprocess.CompletedProcess(
+                 [], 0, stdout=f"QT_INSTALL_PREFIX:{official_qt}")) as run:
             paths = deploy.detect_qt_install_paths(build)
 
+        assert Path(run.call_args.args[0][0]) == official_qt.resolve() / "bin" / qtpaths_name
         assert paths.root == official_qt.resolve()
         assert paths.prefix == official_qt.resolve()
         assert paths.plugins == official_qt.resolve() / "plugins"
@@ -291,6 +323,85 @@ def test_qt_override_must_match_build_qt(deploy) -> None:
             assert "does not match" in str(error)
         else:
             raise AssertionError("a deployment Qt override must match the build Qt")
+
+
+def test_windows_packaging_uses_kit_executables_and_release_dlls(deploy) -> None:
+    with tempfile.TemporaryDirectory() as temporary:
+        root = Path(temporary)
+        qt = root / "Qt"
+        stage = root / "stage"
+        paths = deploy.QtInstallPaths(qt, qt, qt / "plugins", qt / "qml", qt / "lib")
+        for name in ("qtpaths", "windeployqt"):
+            tool = qt / "bin" / f"{name}.exe"
+            write(tool)
+            tool.chmod(0o755)
+            with mock.patch.object(deploy, "IS_WINDOWS", True):
+                assert deploy.find_qt_tool(name, qt, allow_path_fallback=False) == tool
+
+        module = Path("qml/QtQuick/Controls")
+        for name in ("qmldir", "plugin.dll", "plugind.dll", "keyboard.dll"):
+            write(qt / module / name)
+        deploy.copy_qt_runtime_plugins(paths, stage, {}, ["qml/QtQuick"], "windows")
+        assert sorted(path.name for path in (stage / module).iterdir()) == [
+            "keyboard.dll", "plugin.dll", "qmldir"]
+
+
+def test_windows_runtime_locations(deploy) -> None:
+    with tempfile.TemporaryDirectory() as temporary:
+        root = Path(temporary)
+        build = root / "build"
+        name = "PluginBasedApp"
+        for directory in (build, build / "Release", build / "app", build / "app/Release"):
+            binary = directory / f"{name}.exe"
+            write(binary)
+            assert deploy.windows_app_binary(build, name) == binary
+            binary.unlink()
+
+        write(build / "plugins/Release/PlayPlugin.dll", "release")
+        write(build / "plugins/Debug/PlayPlugin.dll", "debug")
+        write(build / "QuickUI/Components/impl/qmldir")
+        write(build / "QuickUI/Components/impl/Release/Implplugin.dll", "release")
+        write(build / "QuickUI/Components/impl/Debug/Implplugind.dll", "debug")
+        target = root / "multi"
+        deploy.copy_windows_plugins(build, target / "plugins", target / "qml", ["QuickUI"])
+        assert (target / "plugins/PlayPlugin.dll").read_text() == "release"
+        assert (target / "qml/QuickUI/Components/impl/Implplugin.dll").read_text() == "release"
+        assert not list(target.rglob("Debug"))
+        assert not list(target.rglob("Release"))
+        write(build / "plugins/Release/codec.dll", "release")
+        write(build / "plugins/Debug/codec.dll", "debug")
+        deployed = target / "plugins/PlayPlugin.dll"
+        deploy.copy_runtime_dependency_closure(
+            [deployed], target,
+            lambda path: ["codec.dll"] if path.name == deployed.name else [],
+            [build / "plugins"], deploy.is_windows_system_dependency)
+        assert (target / "codec.dll").read_text() == "release"
+
+        redist = root / "VC/Redist/MSVC/14.42"
+        crt = redist / "x64/Microsoft.VC143.CRT"
+        write(crt / "vcruntime140.dll")
+        write(redist / "x86/Microsoft.VC143.CRT/vcruntime140.dll")
+        write(redist / "debug_nonredist/x64/Microsoft.VC143.DebugCRT/vcruntime140d.dll")
+        with mock.patch.dict(os.environ, {"VCToolsRedistDir": str(redist)}):
+            assert deploy.windows_crt_directories() == [crt]
+        with mock.patch.dict(os.environ, {"VCINSTALLDIR": str(root / "VC")}):
+            os.environ.pop("VCToolsRedistDir", None)
+            assert deploy.windows_crt_directories() == [crt]
+
+        executable = build / f"{name}.exe"
+        write(executable)
+        write(build / "debug/bin/avcodec.dll", "debug")
+        release_bin = build / "vcpkg_installed/x64-windows/bin"
+        write(release_bin / "avcodec.dll", "release")
+        stage = root / "stage"
+        deploy.copy_runtime_dependency_closure(
+            [executable], stage,
+            lambda path: ["DBGHELP.dll", "avcodec.dll", "vcruntime140.dll"]
+            if path.name == executable.name else [],
+            [build, crt, release_bin], deploy.is_windows_system_dependency)
+        assert (stage / "avcodec.dll").read_text(encoding="utf-8") == "release"
+        assert (stage / "vcruntime140.dll").is_file()
+        assert not (stage / "DBGHELP.dll").exists()
 
 
 def test_runtime_resources_are_self_contained(deploy) -> None:
@@ -452,6 +563,9 @@ Load command 1
 def test_runtime_resource_verifier_rejects_incomplete_bundle(verifier) -> None:
     with tempfile.TemporaryDirectory() as temporary:
         bundle = Path(temporary) / "PluginBasedApp.app"
+        write(bundle / "Contents/MacOS/PluginBasedApp")
+        write(bundle / "Contents/PlugIns/platforms/libqcocoa.dylib")
+        write(bundle / "Contents/PlugIns/multimedia/libdarwinmediaplugin.dylib")
         write(bundle / "Contents" / "plugins.json",
               '{"plugins":["DummyPlugin","PlayPlugin"]}')
         write(bundle / "Contents" / "PlugIns" / "DummyPlugin.json")
@@ -476,8 +590,8 @@ def test_verifier_rejects_existing_host_absolute_dependency(verifier) -> None:
         write(binary)
         write(host_dependency)
 
-        with mock.patch.object(
-                verifier, "get_direct_deps", return_value=[str(host_dependency)]):
+        with mock.patch.object(verifier.platform, "system", return_value="Darwin"), \
+             mock.patch.object(verifier, "get_direct_deps", return_value=[str(host_dependency)]):
             issues, checked = verifier.scan_bundle(stage)
 
         assert checked == 1
@@ -514,6 +628,7 @@ def test_linux_verifier_accepts_bundle_resolution_and_rejects_host_resolution(ve
         for path in (binary, bundled, host):
             write(path)
         binary.chmod(0o755)
+        write(stage / "elsewhere/libMissing.so")
 
         with mock.patch.object(verifier.platform, "system", return_value="Linux"), \
              mock.patch.object(
@@ -533,12 +648,19 @@ def test_linux_verifier_accepts_bundle_resolution_and_rejects_host_resolution(ve
 
 
 def test_windows_verifier_resolves_packaged_dll_names(verifier) -> None:
+    for dependency in ("DbgHelp.DLL", "api-ms-win-core-file-l1-1-0.dll",
+                       "ext-ms-win-ntuser-window-l1-1-0.dll"):
+        assert verifier.is_windows_system_dependency(dependency)
+    for dependency in ("vcruntime140.dll", "missing-third-party.dll"):
+        assert not verifier.is_windows_system_dependency(dependency)
+
     with tempfile.TemporaryDirectory() as temporary:
         stage = Path(temporary) / "stage"
         executable = stage / "PluginBasedApp.exe"
         packaged = stage / "Qt6Core.dll"
         write(executable)
         write(packaged)
+        write(stage / "unrelated/Missing.dll")
 
         with mock.patch.object(verifier.platform, "system", return_value="Windows"), \
              mock.patch.object(
@@ -555,6 +677,33 @@ def test_windows_verifier_resolves_packaged_dll_names(verifier) -> None:
         assert not any("Qt6Core.dll" in issue for issue in issues)
         assert not any("KERNEL32.dll" in issue for issue in issues)
         assert any("Missing.dll" in issue for issue in issues)
+
+
+def test_verifier_requires_working_tools_and_loadable_plugins(verifier) -> None:
+    for system, main, platform, backend in (
+        ("Windows", "PluginBasedApp.exe", "qwindows.dll", "windowsmediaplugin.dll"),
+        ("Linux", "bin/PluginBasedApp", "libqxcb.so", "libffmpegmediaplugin.so"),
+    ):
+        with tempfile.TemporaryDirectory() as temporary, \
+             mock.patch.object(verifier.platform, "system", return_value=system):
+            stage = Path(temporary)
+            assert verifier.scan_bundle(stage)[0]
+            binary = stage / main
+            write(binary)
+            binary.chmod(0o755)
+            with mock.patch.object(subprocess, "check_output", side_effect=FileNotFoundError):
+                issues, checked = verifier.scan_bundle(stage)
+            assert checked == 0 and any(binary.name in issue for issue in issues)
+            plugins = binary.parent / "plugins"
+            write(binary.parent / "plugins.json", '{"plugins":[]}')
+            write(binary.parent / "themes/dark.json")
+            write(plugins / "unrelated" / backend)
+            issues = verifier.scan_runtime_resources(stage)
+            assert any("multimedia" in issue for issue in issues)
+            assert any("platforms" in issue for issue in issues)
+            write(plugins / "platforms" / platform)
+            write(plugins / "multimedia" / backend)
+            assert verifier.scan_runtime_resources(stage) == []
 
 
 def test_partial_qt_install_is_not_ready(setup) -> None:
@@ -616,6 +765,36 @@ def test_macos_packaging_uses_isolated_staging_bundle(deploy) -> None:
         assert (source_bundle / "Contents" / "Frameworks" / "libStale.dylib").is_file()
 
 
+def test_dmg_source_preserves_signed_framework_links(deploy) -> None:
+    with tempfile.TemporaryDirectory() as temporary:
+        root = Path(temporary)
+        bundle = root / "PluginBasedApp.app"
+        framework = Path("Contents/Frameworks/QtCore.framework")
+        source = bundle / framework
+        write(source / "Versions/A/QtCore")
+        (source / "Versions/Current").symlink_to("A", target_is_directory=True)
+        (source / "QtCore").symlink_to("Versions/Current/QtCore")
+
+        # macOS signs loose files under PlugIns via extended attributes.
+        # A Python copytree on macOS loses them even with symlinks=True.
+        metadata = bundle / "Contents/PlugIns/PlayPlugin.json"
+        write(metadata, "{}")
+        dmg_root = deploy.prepare_dmg_source(bundle)
+        assert (dmg_root / bundle.name / metadata.relative_to(bundle)).samefile(metadata)
+        assert (source / "Versions/Current").is_symlink()
+        assert (source / "QtCore").is_symlink()
+        assert (source / "QtCore").samefile(source / "Versions/A/QtCore")
+        assert (dmg_root / "Applications").is_symlink()
+        assert (dmg_root / "Applications").readlink() == Path("/Applications")
+        write(root / "unrelated.txt")
+        try:
+            deploy.prepare_dmg_source(bundle)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Unexpected files must not be included in the DMG")
+
+
 def test_platform_staging_directory_is_persistent_and_clean(deploy) -> None:
     with tempfile.TemporaryDirectory() as temporary:
         build = Path(temporary) / "build"
@@ -645,7 +824,7 @@ def test_macdeployqt_scans_build_modules_not_deployment_output(deploy) -> None:
     assert "-no-plugins" in command
     assert "-verbose=0" in command
     assert f"-qmldir={bundle / 'Contents' / 'Resources' / 'qml'}" not in command
-    assert "-qmldir=/src/app/qml" in command
+    assert f"-qmldir={Path('/src/app/qml')}" in command
     assert f"-qmldir={build / 'QuickUI'}" in command
 
 
@@ -765,12 +944,14 @@ def test_linux_dependency_parser_preserves_unresolved_names(deploy) -> None:
     dependencies = deploy.parse_ldd_dependencies("""
         linux-vdso.so.1 (0x00007fff)
         libQt6Core.so.6 => /opt/Qt/lib/libQt6Core.so.6 (0x00007f00)
+        libQt6Gui.so.6 => /opt/Qt Kits/lib/libQt6Gui.so.6 (0x00007f01)
         libavcodec.so.61 => not found
         /lib64/ld-linux-x86-64.so.2 (0x00007f01)
     """)
 
     assert dependencies == [
         "/opt/Qt/lib/libQt6Core.so.6",
+        "/opt/Qt Kits/lib/libQt6Gui.so.6",
         "libavcodec.so.61",
         "/lib64/ld-linux-x86-64.so.2",
     ]
@@ -826,6 +1007,8 @@ def main() -> None:
     test_package_script_normalizes_windows_style_cached_paths()
     test_qt_install_paths_use_build_qt_instead_of_path(deploy)
     test_qt_override_must_match_build_qt(deploy)
+    test_windows_packaging_uses_kit_executables_and_release_dlls(deploy)
+    test_windows_runtime_locations(deploy)
     test_runtime_resources_are_self_contained(deploy)
     test_build_info_verifier_enforces_schema_privacy_and_version(verifier)
     test_qt_query_paths_and_plugin_category_are_preserved(deploy)
@@ -835,6 +1018,7 @@ def main() -> None:
     test_universal_macho_architecture_headers_are_not_dependencies(deploy, verifier)
     test_linux_verifier_accepts_bundle_resolution_and_rejects_host_resolution(verifier)
     test_windows_verifier_resolves_packaged_dll_names(verifier)
+    test_verifier_requires_working_tools_and_loadable_plugins(verifier)
     test_partial_qt_install_is_not_ready(setup)
     test_old_macos_deployment_is_cleaned_before_repackaging(deploy)
     test_macos_packaging_uses_isolated_staging_bundle(deploy)
@@ -843,7 +1027,10 @@ def main() -> None:
     test_missing_qml_framework_dependencies_are_copied(deploy)
     test_runtime_dependency_closure_includes_plugin_transitive_dependencies(deploy)
     test_runtime_dependency_closure_rejects_unresolved_dependency(deploy)
-    test_runtime_dependency_closure_preserves_soname_symlink_name(deploy)
+    # These Unix layouts require real symlinks, a privileged operation on Windows.
+    if os.name != "nt":
+        test_dmg_source_preserves_signed_framework_links(deploy)
+        test_runtime_dependency_closure_preserves_soname_symlink_name(deploy)
     test_linux_dependency_parser_preserves_unresolved_names(deploy)
     test_windows_dependency_parser_extracts_dll_names(deploy)
     test_staging_verification_is_an_explicit_packaging_gate(deploy)

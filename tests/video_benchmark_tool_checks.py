@@ -20,6 +20,16 @@ def write_json(path: Path, value: dict) -> None:
     path.write_text(json.dumps(value), encoding="utf-8")
 
 
+def fixture_executable(script: Path) -> Path:
+    if sys.platform == "win32":
+        # Windows cannot launch a Python script using its shebang.
+        launcher = script.with_suffix(".cmd")
+        launcher.write_text(f'@"{sys.executable}" "%~dpn0.py" %*\n', encoding="utf-8")
+        return launcher
+    script.chmod(0o755)
+    return script
+
+
 def result(case_id: str, wall: float, checksum: int) -> dict:
     return {
         "case_id": case_id,
@@ -185,7 +195,7 @@ for name in ('output', 'codec', 'encoder', 'pixel-format', 'profile', 'width', '
 a=p.parse_args()
 Path(a.output).write_bytes(b'generated-media')
 """, encoding="utf-8")
-        generator.chmod(0o755)
+        generator = fixture_executable(generator)
         generated_manifest = root / "generated-manifest.json"
         write_json(generated_manifest, {
             "schema_version": 1,
@@ -263,7 +273,7 @@ result={
 }
 Path(a.output).write_text(json.dumps(result), encoding='utf-8')
 """, encoding="utf-8")
-        fake_runner.chmod(0o755)
+        fake_runner = fixture_executable(fake_runner)
 
         f1_command = [
             sys.executable,
@@ -295,7 +305,7 @@ Path(a.output).write_text(json.dumps(result), encoding='utf-8')
         write_json(rate_root / "suite.json", {
             "schema_version": 1,
             "label": "test",
-            "runs": 3,
+            "runs": 6,
             "window_ms": 4000,
             "build_type": "Release",
             "runner": "test-runner",
@@ -317,8 +327,9 @@ Path(a.output).write_text(json.dumps(result), encoding='utf-8')
                 "rate": rate,
                 "legacy": legacy,
             })
-            for index in range(1, 4):
+            for index in range(1, 7):
                 expected_wall = 4000 / rate
+                rss_growth = (index - 2) * 1024
                 write_json(case_dir / f"run-{index:02d}.json", {
                     "completed": True,
                     "scenario": {"confirmed_rate_changes": 0, "seek_completions": 0},
@@ -338,7 +349,9 @@ Path(a.output).write_text(json.dumps(result), encoding='utf-8')
                         "user_cpu_ms": 100,
                         "system_cpu_ms": 10,
                         "max_rss_bytes": 100 * 1024 * 1024,
-                        "rss_growth_bytes": 1024,
+                        "rss_before_bytes": 32 * 1024 * 1024,
+                        "rss_after_bytes": 32 * 1024 * 1024 + rss_growth,
+                        "rss_growth_bytes": rss_growth,
                     },
                     "runtime": {
                         "video_dropped_late": 0,
@@ -362,16 +375,57 @@ Path(a.output).write_text(json.dumps(result), encoding='utf-8')
             "--output-markdown", str(rate_markdown),
         ]
         subprocess.run(rate_command, check=True, capture_output=True, text=True)
-        assert json.loads(rate_json.read_text(encoding="utf-8"))["decision"] == "PASS"
+        old_gate = json.loads(rate_json.read_text(encoding="utf-8"))
+        assert old_gate["decision"] == "PASS"
+        assert old_gate["cases"]["steady_audio_1_5"]["completed_count"] == 6
 
         failed_run = rate_root / "steady_audio_1_5" / "run-03.json"
         failed_result = json.loads(failed_run.read_text(encoding="utf-8"))
+        for before, after, growth in (
+            (0, 0, 0),  # Old Linux runners reported unavailable measurements as zero.
+            (1024, 1024, None),
+            (1024, 1024 + 17 * 1024 * 1024, 17 * 1024 * 1024),
+        ):
+            timing = dict(failed_result["timing"], rss_before_bytes=before,
+                          rss_after_bytes=after, rss_growth_bytes=growth)
+            write_json(failed_run, dict(failed_result, timing=timing))
+            subprocess.run(rate_command, check=True, capture_output=True, text=True)
+            failed_gate = json.loads(rate_json.read_text(encoding="utf-8"))
+            assert failed_gate["decision"] == "FAIL"
+            assert any("RSS" in reason for reason in failed_gate["failures"])
+
         failed_result["timing"]["wall_ms"] *= 1.2
         write_json(failed_run, failed_result)
         subprocess.run(rate_command, check=True, capture_output=True, text=True)
         failed_gate = json.loads(rate_json.read_text(encoding="utf-8"))
         assert failed_gate["decision"] == "FAIL"
         assert any("wall error" in reason for reason in failed_gate["failures"])
+
+        # Rerun just one case three times. The three old successful samples
+        # numbered 4–6 and all other cases must not affect this smaller suite.
+        failed_runner = root / "failed-runner.py"
+        failed_runner.write_text(
+            "#!/usr/bin/env python3\nraise SystemExit('Cannot read current process RSS')\n",
+            encoding="utf-8",
+        )
+        subprocess.run([
+            sys.executable, str(PLAYBACK_RATE_TOOL), "run",
+            "--runner", str(fixture_executable(failed_runner)),
+            "--av-input", str(media), "--video-input", str(media), "--audio-input", str(media),
+            "--case", "steady_audio_1_5", "--label", "test",
+            "--output-dir", str(rate_root), "--output-json", str(rate_json),
+            "--output-markdown", str(rate_markdown),
+        ], check=True, capture_output=True, text=True)
+        failed_gate = json.loads(rate_json.read_text(encoding="utf-8"))
+        assert failed_gate["decision"] == "FAIL"
+        assert set(failed_gate["cases"]) == {"steady_audio_1_5"}
+        assert failed_gate["cases"]["steady_audio_1_5"]["run_count"] == 3
+        assert failed_gate["cases"]["steady_audio_1_5"]["completed_count"] == 0
+        assert any("RSS" in reason for reason in failed_gate["failures"])
+        assert "RSS" in json.loads(failed_run.read_text(encoding="utf-8"))["error"]
+        assert (failed_run.parent / "run-06.json").is_file()
+        subprocess.run(rate_command, check=True, capture_output=True, text=True)
+        assert json.loads(rate_json.read_text(encoding="utf-8"))["cases"] == failed_gate["cases"]
 
 
 if __name__ == "__main__":

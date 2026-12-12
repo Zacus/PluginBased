@@ -82,8 +82,6 @@ qt_add_qml_module(PlayPlugin
         src/model/MediaInfo.h
         src/common/FFmpegUtils.h
         src/video/native/NativeVideoFrame.h
-        src/video/native/AppleMetalVideoTextureBridge.h
-        src/video/native/AppleMetalVideoTextureBridge.mm
         src/video/render/VideoMaterial.h src/video/render/VideoMaterial.cpp
         src/video/render/VideoNode.h src/video/render/VideoNode.cpp
         src/video/render/VideoSurfaceGeometry.h src/video/render/VideoSurfaceGeometry.cpp
@@ -151,6 +149,10 @@ else()
 endif()
 
 if(APPLE)
+    target_sources(PlayPlugin PRIVATE
+        src/video/native/AppleMetalVideoTextureBridge.h
+        src/video/native/AppleMetalVideoTextureBridge.mm
+    )
     target_link_libraries(PlayPlugin PRIVATE
         media_sdk::platform_audio_macos
         "-framework CoreVideo"
@@ -158,13 +160,15 @@ if(APPLE)
         "-framework QuartzCore"
         "-framework VideoToolbox"
     )
+else()
+    target_sources(PlayPlugin PRIVATE src/playback/QtAudioOutput.cpp)
 endif()
 
 # ── 运行时符号解析选项 ────────────────────────────────────────
 # PluginManager 等宿主符号在 dlopen 后由主程序（ENABLE_EXPORTS=ON）提供。
 if(APPLE)
     target_link_options(PlayPlugin PRIVATE -Wl,-undefined,dynamic_lookup)
-else()
+elseif(UNIX)
     target_link_options(PlayPlugin PRIVATE -Wl,--allow-shlib-undefined)
 endif()
 

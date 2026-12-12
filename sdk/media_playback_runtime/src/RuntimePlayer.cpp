@@ -266,6 +266,12 @@ struct RuntimePlayer::Impl {
             publishPlaybackClockTick();
         })
     {
+        // PlaybackSession disables the audio clock for media with no audio track.
+        // Such a timeline uses the video scheduler and never touches an audio device.
+        if (!config.audioClockEnabled) {
+            dependencies.audioOutput = nullptr;
+            dependencies.audioTempoProcessor = nullptr;
+        }
     }
 
     ~Impl()
@@ -277,8 +283,10 @@ struct RuntimePlayer::Impl {
 
     Result<void> open()
     {
-        if (!dependencies.audioOutput || !dependencies.videoPresenter)
-            return dependencyError("RuntimePlayer requires audio output and video presenter");
+        if (!dependencies.videoPresenter)
+            return dependencyError("RuntimePlayer requires a video presenter");
+        if (config.audioClockEnabled && !dependencies.audioOutput)
+            return dependencyError("RuntimePlayer requires audio output for the audio clock");
         if (!isPlaybackRateSupported(config.playbackRate)) {
             return Result<void>::failure({
                 .code = MediaErrorCode::InvalidArgument,
@@ -310,18 +318,20 @@ struct RuntimePlayer::Impl {
             }
         }
 
-        auto audioOpen = dependencies.audioOutput->open(config.audioFormat);
-        if (!audioOpen.ok()) {
-            if (dependencies.audioTempoProcessor)
-                dependencies.audioTempoProcessor->reset();
-            return audioOpen;
-        }
-        auto audioResume = dependencies.audioOutput->resume();
-        if (!audioResume.ok()) {
-            dependencies.audioOutput->close();
-            if (dependencies.audioTempoProcessor)
-                dependencies.audioTempoProcessor->reset();
-            return audioResume;
+        if (dependencies.audioOutput) {
+            auto audioOpen = dependencies.audioOutput->open(config.audioFormat);
+            if (!audioOpen.ok()) {
+                if (dependencies.audioTempoProcessor)
+                    dependencies.audioTempoProcessor->reset();
+                return audioOpen;
+            }
+            auto audioResume = dependencies.audioOutput->resume();
+            if (!audioResume.ok()) {
+                dependencies.audioOutput->close();
+                if (dependencies.audioTempoProcessor)
+                    dependencies.audioTempoProcessor->reset();
+                return audioResume;
+            }
         }
 
         {
@@ -352,7 +362,8 @@ struct RuntimePlayer::Impl {
         }
 
         dependencies.videoPresenter->setEvents(&owner);
-        audioThread = std::thread([this]() { audioLoop(); });
+        if (dependencies.audioOutput)
+            audioThread = std::thread([this]() { audioLoop(); });
         videoThread = std::thread([this]() { videoLoop(); });
         clockTicker.start();
         return Result<void>::success();
@@ -360,7 +371,7 @@ struct RuntimePlayer::Impl {
 
     RuntimeFramePushResult enqueueAudio(RuntimeAudioFrame frame)
     {
-        if (!isRunning())
+        if (!dependencies.audioOutput || !isRunning())
             return { .status = RuntimeFramePushStatus::Closed };
 
         const auto pushResult = audioQueue.push(std::move(frame));
@@ -419,7 +430,9 @@ struct RuntimePlayer::Impl {
         if (!isCurrent(eofSessionId, eofGeneration))
             return;
 
-        const auto audioResult = audioQueue.pushEndOfStream(eofSessionId, eofGeneration);
+        const auto audioResult = dependencies.audioOutput
+            ? audioQueue.pushEndOfStream(eofSessionId, eofGeneration)
+            : RuntimeFramePushResult { .status = RuntimeFramePushStatus::Accepted };
         const auto videoResult = videoQueue.pushEndOfStream(eofSessionId, eofGeneration);
         const auto audioAccepted = audioResult.status == RuntimeFramePushStatus::Accepted
             || audioResult.status == RuntimeFramePushStatus::Backpressured;
@@ -463,7 +476,8 @@ struct RuntimePlayer::Impl {
             scheduler.pause();
         }
 
-        dependencies.audioOutput->pause();
+        if (dependencies.audioOutput)
+            dependencies.audioOutput->pause();
         m_controlChanged.notify_all();
     }
 
@@ -491,7 +505,8 @@ struct RuntimePlayer::Impl {
             resumingGeneration = generation;
         }
 
-        const auto result = dependencies.audioOutput->resume();
+        const auto result = dependencies.audioOutput
+            ? dependencies.audioOutput->resume() : Result<void>::success();
         bool pauseOutput = false;
         bool reportFailure = false;
         {
@@ -513,7 +528,7 @@ struct RuntimePlayer::Impl {
                 reportFailure = true;
             }
         }
-        if (pauseOutput)
+        if (pauseOutput && dependencies.audioOutput)
             dependencies.audioOutput->pause();
         m_controlChanged.notify_all();
         m_presentCapacityChanged.notify_all();
@@ -647,7 +662,13 @@ struct RuntimePlayer::Impl {
         }
 
         // seek 期间保留上一帧，等目标侧新帧提交后自然替换，避免精确预滚或异常 EOF 阶段黑屏。
-        const auto flushResult = dependencies.audioOutput->flush();
+        auto flushResult = Result<void>::success();
+        if (dependencies.audioOutput) {
+            // Supersede the old callback immediately, but wait for its device
+            // transition before accepting PCM on the new timeline.
+            std::lock_guard transitionLock(m_audioTransitionMutex);
+            flushResult = dependencies.audioOutput->flush();
+        }
         if (newPlaybackRate.has_value())
             activePlaybackRate.store(targetPlaybackRate, std::memory_order_release);
         m_controlChanged.notify_all();
@@ -686,15 +707,19 @@ struct RuntimePlayer::Impl {
         m_presentCapacityChanged.notify_all();
         clockTicker.stop();
 
-        dependencies.audioOutput->pause();
-        (void)dependencies.audioOutput->flush();
+        if (dependencies.audioOutput) {
+            std::lock_guard transitionLock(m_audioTransitionMutex);
+            dependencies.audioOutput->pause();
+            (void)dependencies.audioOutput->flush();
+        }
         joinWorkers();
 
         if (dependencies.audioTempoProcessor)
             dependencies.audioTempoProcessor->reset();
         tempoGeneration = 0;
 
-        dependencies.audioOutput->close();
+        if (dependencies.audioOutput)
+            dependencies.audioOutput->close();
         dependencies.videoPresenter->clear();
 
         std::lock_guard lock(m_mutex);
@@ -730,7 +755,7 @@ struct RuntimePlayer::Impl {
             active = running;
             activeGeneration = generation;
         }
-        if (!active || !dependencies.audioOutput)
+        if (!active)
             return {};
 
         return effectivePlaybackClock(activeGeneration);
@@ -765,6 +790,7 @@ struct RuntimePlayer::Impl {
 
     void audioLoop()
     {
+        lastAudioWriteGeneration = 0;
         while (true) {
             RuntimeAudioFrame queuedFrame;
             const auto pop = audioQueue.waitPop(queuedFrame);
@@ -933,11 +959,13 @@ struct RuntimePlayer::Impl {
             .playbackRate = currentPlaybackRate(),
         });
         if (!writeResult.ok()) {
-            if (isCurrent(checkedSessionId, checkedGeneration))
-                reportRuntimeError(writeResult.error());
+            handleAudioProcessingFailure(checkedSessionId, checkedGeneration,
+                                         writeResult.error(), AudioFailure::Device);
             return false;
         }
 
+        if (!outputSamples.empty())
+            lastAudioWriteGeneration = checkedGeneration;
         std::lock_guard lock(m_mutex);
         if (!isCurrentLocked(checkedSessionId, checkedGeneration))
             return false;
@@ -1003,6 +1031,17 @@ struct RuntimePlayer::Impl {
     {
         while (isCurrent(checkedSessionId, checkedGeneration)) {
             const auto snapshot = dependencies.audioOutput->clock();
+            // A closed output is distinct from an empty device queue. Ignore
+            // generation changes due to stop/seek in the failure handler.
+            if (!snapshot.valid && snapshot.generation == 0
+                && lastAudioWriteGeneration == checkedGeneration) {
+                handleAudioProcessingFailure(checkedSessionId, checkedGeneration, {
+                    .code = MediaErrorCode::InternalStateError,
+                    .message = "Audio device closed while draining queued samples",
+                    .detail = {},
+                }, AudioFailure::Device);
+                return false;
+            }
             if (!snapshot.valid || snapshot.generation != checkedGeneration
                 || snapshot.queuedDuration <= std::chrono::microseconds::zero()) {
                 return true;
@@ -1022,15 +1061,19 @@ struct RuntimePlayer::Impl {
         return false;
     }
 
+    enum class AudioFailure { Tempo, Device };
+
     void handleAudioProcessingFailure(SessionId checkedSessionId,
                                       Generation checkedGeneration,
-                                      MediaError error)
+                                      MediaError error,
+                                      AudioFailure source = AudioFailure::Tempo)
     {
         bool accepted = false;
         {
             std::lock_guard lock(m_mutex);
             if (isCurrentLocked(checkedSessionId, checkedGeneration)) {
-                ++diagnostics.audioTempoFailureCount;
+                if (source == AudioFailure::Tempo)
+                    ++diagnostics.audioTempoFailureCount;
                 audioProcessingFailedGeneration = checkedGeneration;
                 seekPreview = SeekPreview::None;
                 playbackRequested = false;
@@ -1157,10 +1200,11 @@ struct RuntimePlayer::Impl {
                 .playbackRate = playbackRate,
             });
             if (!writeResult.ok()) {
-                if (isCurrent(checkedSessionId, decision.generation))
-                    reportRuntimeError(writeResult.error());
+                handleAudioProcessingFailure(checkedSessionId, decision.generation,
+                                             writeResult.error(), AudioFailure::Device);
                 return false;
             }
+            lastAudioWriteGeneration = decision.generation;
 
             remaining -= mediaChunkDuration;
             chunkPts += mediaChunkDuration;
@@ -1473,9 +1517,8 @@ struct RuntimePlayer::Impl {
             else
                 videoEofSeen = true;
 
-            if (audioEofSeen && videoEofSeen && !eofNotificationSent) {
-                if (config.audioClockEnabled)
-                    scheduler.pause();
+            if ((!dependencies.audioOutput || audioEofSeen) && videoEofSeen && !eofNotificationSent) {
+                scheduler.pause();
                 ++diagnostics.eofPresented;
                 completed = true;
                 eofNotificationSent = true;
@@ -1506,6 +1549,9 @@ struct RuntimePlayer::Impl {
         SessionId activeSession = 0;
         RuntimeFallbackAction fallbackAction;
         bool requestCpuDecode = false;
+        // Reserve the device transition before publishing a new generation.
+        // Never wait for this lock while holding m_mutex or call events under it.
+        std::unique_lock transitionLock(m_audioTransitionMutex);
         {
             std::lock_guard lock(m_mutex);
             // A seek can overtake present() or its asynchronous completion.
@@ -1551,13 +1597,13 @@ struct RuntimePlayer::Impl {
             };
         }
 
-        if (transition.pauseAudio)
+        if (transition.pauseAudio && dependencies.audioOutput)
             dependencies.audioOutput->pause();
-        if (transition.flushAudio && isCurrent(activeSession, transition.newGeneration)) {
-            const auto flushResult = dependencies.audioOutput->flush();
-            if (!flushResult.ok() && isCurrent(activeSession, transition.newGeneration))
-                reportRuntimeError(flushResult.error());
-        }
+        const auto flushResult = transition.flushAudio && dependencies.audioOutput
+            ? dependencies.audioOutput->flush() : Result<void>::success();
+        transitionLock.unlock();
+        if (!flushResult.ok() && isCurrent(activeSession, transition.newGeneration))
+            reportRuntimeError(flushResult.error());
         if (!isCurrent(activeSession, transition.newGeneration))
             return;
         if (transition.clearPresenter)
@@ -1628,7 +1674,7 @@ struct RuntimePlayer::Impl {
         Generation activeGeneration = 0;
         {
             std::lock_guard lock(m_mutex);
-            if (!running || paused || generation == 0)
+            if (!running || paused || eofNotificationSent || generation == 0)
                 return;
             activeSessionId = sessionId;
             activeGeneration = generation;
@@ -1640,7 +1686,7 @@ struct RuntimePlayer::Impl {
 
         {
             std::lock_guard lock(m_mutex);
-            if (!isCurrentLocked(activeSessionId, activeGeneration) || paused)
+            if (!isCurrentLocked(activeSessionId, activeGeneration) || paused || eofNotificationSent)
                 return;
         }
 
@@ -1679,6 +1725,7 @@ struct RuntimePlayer::Impl {
     std::atomic_bool audioMuted { sanitizeAudioControls(config.audioControls).muted };
     std::atomic<double> activePlaybackRate { config.playbackRate };
     mutable std::mutex m_mutex;
+    std::mutex m_audioTransitionMutex;
     std::condition_variable m_controlChanged;
     std::condition_variable m_presentCapacityChanged;
     std::thread audioThread;
@@ -1688,6 +1735,7 @@ struct RuntimePlayer::Impl {
     SessionId sessionId = 0;
     Generation generation = 0;
     Generation tempoGeneration = 0;
+    Generation lastAudioWriteGeneration = 0; // Audio thread only.
     Generation audioProcessingFailedGeneration = 0;
     Generation resumingGeneration = 0;
     bool running = false;

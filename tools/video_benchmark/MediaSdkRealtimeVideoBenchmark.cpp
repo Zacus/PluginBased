@@ -1,3 +1,5 @@
+#include "BenchmarkMain.h"
+#include "BenchmarkProcessStats.h"
 #include "media_sdk/session/PlaybackSession.h"
 #include "media_sdk/audio/ffmpeg/FfmpegAudioTempoProcessor.h"
 #include "media_sdk/runtime/PlaybackRate.h"
@@ -8,6 +10,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -17,11 +20,6 @@
 #include <sstream>
 #include <string>
 #include <string_view>
-#include <sys/resource.h>
-#include <sys/utsname.h>
-#if defined(__APPLE__)
-#include <mach/mach.h>
-#endif
 #include <thread>
 #include <vector>
 
@@ -74,11 +72,11 @@ std::optional<Options> parseOptions(int argc, char** argv)
             if (argument == "--input") {
                 const auto value = nextValue(i, argc, argv);
                 if (!value) return std::nullopt;
-                options.input = *value;
+                options.input = media_benchmark::pathFromUtf8(*value);
             } else if (argument == "--output") {
                 const auto value = nextValue(i, argc, argv);
                 if (!value) return std::nullopt;
-                options.output = *value;
+                options.output = media_benchmark::pathFromUtf8(*value);
             } else if (argument == "--label") {
                 const auto value = nextValue(i, argc, argv);
                 if (!value) return std::nullopt;
@@ -128,43 +126,6 @@ std::optional<Options> parseOptions(int argc, char** argv)
         return std::nullopt;
     }
     return options;
-}
-
-double timevalSeconds(const timeval& value)
-{
-    return static_cast<double>(value.tv_sec) + static_cast<double>(value.tv_usec) / 1'000'000.0;
-}
-
-std::uint64_t maxRssBytes(const rusage& usage)
-{
-#if defined(__APPLE__)
-    return static_cast<std::uint64_t>(usage.ru_maxrss);
-#else
-    return static_cast<std::uint64_t>(usage.ru_maxrss) * 1024ULL;
-#endif
-}
-
-std::uint64_t currentRssBytes()
-{
-#if defined(__APPLE__)
-    mach_task_basic_info_data_t info {};
-    mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
-    if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO,
-                  reinterpret_cast<task_info_t>(&info), &count) != KERN_SUCCESS) {
-        return 0;
-    }
-    return static_cast<std::uint64_t>(info.resident_size);
-#else
-    return 0;
-#endif
-}
-
-std::string systemName()
-{
-    utsname info {};
-    if (uname(&info) != 0)
-        return "unknown";
-    return std::string(info.sysname) + " " + info.release + " " + info.machine;
 }
 
 class RealtimeAudioOutput final : public media_sdk::runtime::IAudioOutput {
@@ -434,7 +395,7 @@ public:
         if (m_audioOutput && m_presentedFrames > 15) {
             const auto audioClock = m_audioOutput->clock();
             if (audioClock.valid) {
-                const auto drift = std::llabs((frame.pts() - audioClock.position).count());
+                const std::int64_t drift = std::abs((frame.pts() - audioClock.position).count());
                 m_avDriftAbsoluteTotalUs += drift;
                 m_avDriftAbsoluteMaxUs = std::max(m_avDriftAbsoluteMaxUs, drift);
                 ++m_avDriftSamples;
@@ -629,7 +590,7 @@ private:
 
 } // namespace
 
-int main(int argc, char** argv)
+int media_benchmark::run(int argc, char** argv)
 {
     const auto options = parseOptions(argc, argv);
     if (!options) {
@@ -675,9 +636,8 @@ int main(int argc, char** argv)
     }
     const auto mediaInfo = events.mediaInfo();
 
-    rusage usageBefore {};
-    getrusage(RUSAGE_SELF, &usageBefore);
-    const auto rssBefore = currentRssBytes();
+    const auto usageBefore = media_benchmark::processStats();
+    const auto rssBefore = media_benchmark::currentRssBytes();
     const auto started = std::chrono::steady_clock::now();
     const auto deadline = started + options->timeout;
     audioOutput.setBenchmarkStart(started);
@@ -739,9 +699,9 @@ int main(int argc, char** argv)
         if (options->scenario == "steady") {
             reachedTarget = waitForMediaPosition(mediaTarget / 2);
             if (reachedTarget)
-                rssMeasurementStart = currentRssBytes();
+                rssMeasurementStart = media_benchmark::currentRssBytes();
         } else {
-            rssMeasurementStart = currentRssBytes();
+            rssMeasurementStart = media_benchmark::currentRssBytes();
             reachedTarget = true;
         }
         if (reachedTarget)
@@ -758,13 +718,20 @@ int main(int argc, char** argv)
     const auto presenterSnapshot = presenter.snapshot();
     session.stop();
     const auto elapsed = std::chrono::steady_clock::now() - started;
-    rusage usageAfter {};
-    getrusage(RUSAGE_SELF, &usageAfter);
-    const auto rssAfter = currentRssBytes();
+    const auto usageAfter = media_benchmark::processStats();
+    const auto rssAfter = media_benchmark::currentRssBytes();
 
+    if (!rssBefore || !rssMeasurementStart || !rssAfter) {
+        std::cerr << "Cannot read current process RSS\n";
+        return 1;
+    }
+    if (!usageBefore || !usageAfter) {
+        std::cerr << "Cannot read process CPU time or peak memory usage\n";
+        return 1;
+    }
+    const auto userMs = usageAfter->userCpuMs - usageBefore->userCpuMs;
+    const auto systemMs = usageAfter->systemCpuMs - usageBefore->systemCpuMs;
     const auto wallMs = std::chrono::duration<double, std::milli>(elapsed).count();
-    const auto userMs = (timevalSeconds(usageAfter.ru_utime) - timevalSeconds(usageBefore.ru_utime)) * 1000.0;
-    const auto systemMs = (timevalSeconds(usageAfter.ru_stime) - timevalSeconds(usageBefore.ru_stime)) * 1000.0;
     const auto latenessAverageUs = presenterSnapshot.presentedFrames > 0
         ? static_cast<double>(presenterSnapshot.latenessTotalUs)
             / static_cast<double>(presenterSnapshot.presentedFrames)
@@ -784,10 +751,11 @@ int main(int argc, char** argv)
             ? presenterSnapshot.lastPresentedPtsMs
             : eventSnapshot.position.count());
 
-    std::filesystem::create_directories(options->output.parent_path());
+    if (options->output.has_parent_path())
+        std::filesystem::create_directories(options->output.parent_path());
     std::ofstream output(options->output);
     if (!output) {
-        std::cerr << "Cannot open output: " << options->output << '\n';
+        std::cerr << "Cannot open output: " << pathToUtf8(options->output) << '\n';
         return 1;
     }
     output << std::fixed << std::setprecision(3)
@@ -795,8 +763,8 @@ int main(int argc, char** argv)
            << "  \"schema_version\": 2,\n"
            << "  \"benchmark_kind\": \"realtime_pipeline\",\n"
            << "  \"label\": \"" << jsonEscape(options->label) << "\",\n"
-           << "  \"input\": \"" << jsonEscape(std::filesystem::absolute(options->input).string()) << "\",\n"
-           << "  \"system\": \"" << jsonEscape(systemName()) << "\",\n"
+           << "  \"input\": \"" << jsonEscape(pathToUtf8(std::filesystem::absolute(options->input))) << "\",\n"
+           << "  \"system\": \"" << jsonEscape(media_benchmark::systemName()) << "\",\n"
            << "  \"completed\": " << (completed ? "true" : "false") << ",\n"
            << "  \"scenario\": {\"name\":\"" << jsonEscape(options->scenario)
            << "\",\"requested_rate\":" << options->playbackRate
@@ -826,13 +794,13 @@ int main(int argc, char** argv)
            << ",\"media_position_ms\":" << measuredPositionMs
            << ",\"user_cpu_ms\":" << userMs
            << ",\"system_cpu_ms\":" << systemMs
-           << ",\"max_rss_bytes\":" << maxRssBytes(usageAfter)
-           << ",\"rss_play_start_bytes\":" << rssBefore
-           << ",\"rss_before_bytes\":" << rssMeasurementStart
-           << ",\"rss_after_bytes\":" << rssAfter
+           << ",\"max_rss_bytes\":" << usageAfter->maxRssBytes
+           << ",\"rss_play_start_bytes\":" << *rssBefore
+           << ",\"rss_before_bytes\":" << *rssMeasurementStart
+           << ",\"rss_after_bytes\":" << *rssAfter
            << ",\"rss_growth_bytes\":"
-           << (static_cast<std::int64_t>(rssAfter)
-               - static_cast<std::int64_t>(rssMeasurementStart))
+           << (static_cast<std::int64_t>(*rssAfter)
+               - static_cast<std::int64_t>(*rssMeasurementStart))
            << "},\n"
            << "  \"runtime\": {\"video_queued\":" << diagnostics.videoQueued
            << ",\"playback_rate\":" << diagnostics.playbackRate

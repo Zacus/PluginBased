@@ -4,8 +4,10 @@
 // delegates playback orchestration, A/V sync, queues, audio output, and EOF
 // semantics to media_sdk::session::PlaybackSession through SdkPlaybackAdapter.
 
-#if defined(Q_OS_APPLE)
+#if defined(Q_OS_APPLE) && !defined(PLAYPLUGIN_TEST_QT_AUDIO)
 #include "media_sdk/platform/macos/CoreAudioAudioOutput.h"
+#else
+#include "playback/QtAudioOutput.h"
 #endif
 #include "media_sdk/audio/ffmpeg/FfmpegAudioTempoProcessor.h"
 #include "media_sdk/runtime/PlaybackRate.h"
@@ -166,15 +168,15 @@ void PlaybackPipeline::createSdkRuntimeChain()
         m_sdkAdapter = std::make_unique<SdkPlaybackAdapter>(
             nullptr, m_sdkVideoPresenter.get(), nullptr, m_factory);
     } else {
-#if defined(Q_OS_APPLE)
         m_audioTempoProcessor =
             std::make_unique<media_sdk::audio::ffmpeg::FfmpegAudioTempoProcessor>();
+#if defined(Q_OS_APPLE) && !defined(PLAYPLUGIN_TEST_QT_AUDIO)
         m_sdkAudioOutput = std::make_unique<media_sdk::platform::macos::CoreAudioAudioOutput>();
+#else
+        m_sdkAudioOutput = std::make_unique<QtAudioOutput>();
+#endif
         m_sdkAdapter = std::make_unique<SdkPlaybackAdapter>(
             m_sdkAudioOutput.get(), m_sdkVideoPresenter.get(), m_audioTempoProcessor.get());
-#else
-        return;
-#endif
     }
 
     m_sdkAdapter->setVolume(m_volume);
@@ -206,9 +208,7 @@ void PlaybackPipeline::destroySdkRuntimeChain()
         m_sdkAdapter->stopDecoding();
     m_sdkAdapter.reset();
     m_sdkVideoPresenter.reset();
-#if defined(Q_OS_APPLE)
     m_sdkAudioOutput.reset();
-#endif
     m_audioTempoProcessor.reset();
 }
 

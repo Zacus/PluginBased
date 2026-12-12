@@ -50,6 +50,8 @@ public:
     virtual Result<void> open(const AudioFormat& format) = 0;
     [[nodiscard("inspect the audio write result because stale generations or closed outputs reject frames")]]
     virtual Result<void> write(AudioBufferView buffer) = 0;
+    // After accepting PCM, keep the current generation through drain. An
+    // invalid snapshot with generation zero indicates that the device closed.
     [[nodiscard("clock snapshots drive A/V sync decisions")]]
     virtual ClockSnapshot clock() const = 0;
     virtual void pause() = 0;

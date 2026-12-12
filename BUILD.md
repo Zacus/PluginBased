@@ -6,7 +6,7 @@
 |---|---|---|
 | CMake | 3.24 | 构建系统（打包使用 `--fresh`） |
 | Ninja | 1.10 | Debug/Release Preset 的固定生成器 |
-| C++ 编译器 | C++17 | GCC 11 / Clang 14 / MSVC 2022 |
+| C++ 编译器 | 宿主 C++17，媒体 SDK 和基准测试 C++20 | GCC 11 / Clang 14 / MSVC 2022 |
 | Qt | 6.8.3（精确版本） | 通过 Qt 官方安装器安装，不由此 vcpkg manifest 提供 |
 | spdlog | 1.17.0#0 | 通过 vcpkg 安装 |
 | vcpkg | ea1a7396 | 必须与 `builtin-baseline` 保持一致 |
@@ -112,6 +112,21 @@ cmake --preset release
 cmake --build --preset release --parallel
 ctest --preset release
 ```
+
+### 播放与音频设备验证
+
+macOS 的默认播放管线使用 CoreAudio。Windows 和 Linux 使用 Qt Multimedia 的 `QAudioSink`。Windows 将 Float32 交给 Qt，由其在启动时转换为混音格式。Linux 保持传入的采样率和声道数，优先使用 Float32，必要时转换为 Int16。若没有可用的默认输出或无法启动设备，带音轨的媒体会报告错误。无音轨的视频不打开音频设备。
+
+完成 Debug 构建后，在有默认音频设备的系统上运行以下命令。PowerShell 下先设置 `$env:PLUGINBASED_REQUIRE_AUDIO_DEVICE = "1"`，再单独运行 `ctest` 命令。
+
+```bash
+PLUGINBASED_REQUIRE_AUDIO_DEVICE=1 ctest --preset debug --output-on-failure --no-tests=error \
+  -R '^(playplugin_qt_audio_(output|integration)|media_sdk_playback_runtime_player_mock)$'
+```
+
+`playplugin_qt_audio_output` 使用模拟设备覆盖部分写入、暂停、定位和断开。`playplugin_qt_audio_integration` 在各平台上使用 Qt 输出，生成纯视频、44.1/48 kHz 静音 WAV 和带单声道音轨的 MOV，检查跨页恢复、变速、定位和片尾排空。在 macOS 上只有测试目标切换到该管线。未设置上述变量且没有默认输出时，依赖设备的用例会跳过，纯视频仍会运行。Linux CI 配置了 PulseAudio 虚拟输出并强制执行音频用例。
+
+实际听感和画面同步需在目标系统用带声音的媒体复核。运行打包后的应用，检查音量、静音、跨页暂停与恢复、变速后定位及片尾停止。
 
 ### 直接配置（仅用于排障）
 
@@ -244,9 +259,7 @@ cmake --preset release --fresh \
 | Linux | `dist/PluginBased-<ver>-linux-x86_64.tar.gz` | `ldd`、`patchelf` |
 | Windows | `dist/PluginBased-<ver>-win64.zip` | `windeployqt`（Qt 自带）|
 
-Linux 和 Windows 都从主程序、业务插件、Qt/QML 插件出发递归收集运行时
-依赖闭包，未解析的 FFmpeg、日志库或 Qt 传递依赖会直接使打包失败。可检查的
-staging 分别位于 `build-release/_package_macos`、`_package_linux`和 `_package_windows`。
+Linux 和 Windows 从主程序、业务插件和 Qt/QML 插件递归收集运行库。打包前会检查 Qt 平台和多媒体插件。Linux 通过 `ldd` 验证修正过的运行库路径，Windows 通过 `dumpbin` 验证应用目录中的依赖。三平台的暂存目录分别位于 `build-release/` 下的 `_package_macos`、`_package_linux` 和 `_package_windows`。
 
 ### macOS 注意事项
 

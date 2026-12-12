@@ -18,7 +18,7 @@
 #
 # 依赖:
 #   cmake               编译
-#   python3             核心打包逻辑
+#   python3 或 python   核心打包逻辑（Python 3）
 #   macdeployqt         macOS Qt 框架部署
 #   windeployqt         Windows Qt DLL 部署
 #   ldd / patchelf      Linux 依赖闭包与 rpath 修正
@@ -142,7 +142,15 @@ done
 # ── 前置检查 ──────────────────────────────────────────────────────────────────
 log_step "环境检查"
 
-command -v python3 &>/dev/null || die "缺少 python3"
+PYTHON_EXECUTABLE=""
+for candidate in python3 python; do
+    if command -v "${candidate}" &>/dev/null &&
+       "${candidate}" -c 'import sys; sys.exit(sys.version_info.major != 3)' &>/dev/null; then
+        PYTHON_EXECUTABLE="${candidate}"
+        break
+    fi
+done
+[[ -n "${PYTHON_EXECUTABLE}" ]] || die "未找到可用的 Python 3 解释器"
 [[ -f "${CONFIG_FILE}" ]] || die "配置文件不存在: ${CONFIG_FILE}"
 
 log_info "构建目录: ${BUILD_DIR}"
@@ -202,7 +210,7 @@ if [[ "${NO_VERIFY}" == true ]]; then
   ARGS+=(--skip-verify)
 fi
 
-python3 "${TOOLS_DIR}/deploy.py" "${ARGS[@]}"
+"${PYTHON_EXECUTABLE}" -B "${TOOLS_DIR}/deploy.py" "${ARGS[@]}"
 
 # ── 完整性验证 ────────────────────────────────────────────────────────────────
 log_info "完整性验证由打包器在归档前执行"

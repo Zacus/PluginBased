@@ -23,9 +23,13 @@ import re
 import shutil
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
 from typing import Callable, NamedTuple, Optional
+
+if __package__:
+    from .verify import is_windows_system_dependency, parse_ldd_dependencies
+else:
+    from verify import is_windows_system_dependency, parse_ldd_dependencies
 
 # ── 日志（CI 友好，带颜色，可通过 NO_COLOR 关闭）─────────────────────────────
 _USE_COLOR = sys.stdout.isatty() and os.environ.get("NO_COLOR") != "1"
@@ -76,6 +80,8 @@ def find_qt_tool(
 ) -> Optional[Path]:
     """优先从指定 Qt kit 查找工具；仅显式允许时才查找 PATH。"""
     candidates: list[Path] = []
+    if IS_WINDOWS and not name.lower().endswith(".exe"):
+        name += ".exe"
 
     if qt_dir:
         candidates.append(qt_dir / "bin" / name)
@@ -99,7 +105,7 @@ def find_qt_tool(
                 candidates.append(Path(p) / name)
 
     for c in candidates:
-        if c.exists() and os.access(c, os.X_OK):
+        if c.is_file() and os.access(c, os.X_OK):
             return c
     return None
 
@@ -251,27 +257,6 @@ def _deps_windows(binary: Path) -> list[Path]:
     return [Path(dependency) for dependency in parse_dumpbin_dependencies(result.stdout)]
 
 
-def parse_ldd_dependencies(output: str) -> list[str]:
-    """Parse both resolved and unresolved dependencies from ldd output."""
-    dependencies: list[str] = []
-    for raw_line in output.splitlines():
-        line = raw_line.strip()
-        if not line or "linux-vdso" in line:
-            continue
-        unresolved = re.match(r"(\S+)\s+=>\s+not found$", line)
-        if unresolved:
-            dependencies.append(unresolved.group(1))
-            continue
-        resolved = re.match(r"\S+\s+=>\s+(\S+)\s+\(", line)
-        if resolved:
-            dependencies.append(resolved.group(1))
-            continue
-        direct = re.match(r"(/\S+)\s+\(", line)
-        if direct:
-            dependencies.append(direct.group(1))
-    return dependencies
-
-
 def parse_dumpbin_dependencies(output: str) -> list[str]:
     """Parse dependency names from dumpbin /dependents output."""
     dependencies: list[str] = []
@@ -304,24 +289,16 @@ def is_linux_system_dependency(dependency: str) -> bool:
     )
 
 
-WINDOWS_SYSTEM_DLLS = {
-    "advapi32.dll", "bcrypt.dll", "cfgmgr32.dll", "comdlg32.dll",
-    "crypt32.dll", "d3d11.dll", "dwmapi.dll", "dxgi.dll", "gdi32.dll",
-    "imm32.dll", "iphlpapi.dll", "kernel32.dll", "mpr.dll", "netapi32.dll",
-    "ntdll.dll", "ole32.dll", "oleaut32.dll", "opengl32.dll", "powrprof.dll",
-    "propsys.dll", "psapi.dll", "rpcrt4.dll", "secur32.dll", "setupapi.dll",
-    "shell32.dll", "shlwapi.dll", "user32.dll", "userenv.dll", "uxtheme.dll",
-    "version.dll", "winhttp.dll", "winmm.dll", "winspool.drv", "ws2_32.dll",
-}
-
-
-def is_windows_system_dependency(dependency: str) -> bool:
-    name = Path(dependency.replace("\\", "/")).name.casefold()
-    return (
-        name in WINDOWS_SYSTEM_DLLS
-        or name.startswith("api-ms-win-")
-        or name.startswith("ext-ms-win-")
-    )
+def windows_crt_directories() -> list[Path]:
+    """Find the x64 release CRT even when windeployqt only ships the installer."""
+    redist = os.environ.get("VCToolsRedistDir")
+    if redist:
+        return sorted(Path(redist).glob("x64/Microsoft.VC*.CRT"))
+    vc_dir = os.environ.get("VCINSTALLDIR")
+    if vc_dir:
+        return sorted((Path(vc_dir) / "Redist/MSVC").glob("*/x64/Microsoft.VC*.CRT"),
+                      reverse=True)
+    return []
 
 
 def collect_qt_libs(binary: Path, qt_lib_dir: Path, visited: Optional[set] = None) -> set[Path]:
@@ -384,9 +361,15 @@ def copy_runtime_dependency_closure(
                 direct = root / relative
                 if direct.is_file():
                     return direct
-            matches = sorted(root.rglob(candidate.name))
-            if matches:
-                return matches[0]
+        # Prefer exact Qt, CRT and release vcpkg paths over e.g. vcpkg's debug/bin.
+        other_configs = {"debug", "debug_nonredist", "relwithdebinfo", "minsizerel"}
+        for root in normalized_roots:
+            for match in sorted(root.rglob(candidate.name)):
+                if not match.is_file():
+                    continue
+                if any(part.casefold() in other_configs for part in match.relative_to(root).parts[:-1]):
+                    continue
+                return match
         return None
 
     while queue:
@@ -407,12 +390,9 @@ def copy_runtime_dependency_closure(
                 )
 
             target_name = Path(dependency).name or source.name
-            try:
-                source.resolve().relative_to(destination_dir.resolve())
+            if source.resolve().parent == destination_dir.resolve():
                 queue.append(source.resolve())
                 continue
-            except ValueError:
-                pass
 
             target = destination_dir / target_name
             if target.exists():
@@ -657,6 +637,13 @@ def fix_rpath_linux(binary: Path, lib_rpath: str = "$ORIGIN/../lib") -> None:
 ###          ln -sfn A Versions/Current
 # windows和linux暂时没发现有frameworks相关的文件，所以先不处理frameworks目录
 # =============================================================================
+def _qt_debug_dlls(directory: str, names: list[str]) -> set[str]:
+    """Exclude paired MSVC debug plugins without dropping names ending in d."""
+    siblings = {name.casefold() for name in names}
+    return {name for name in names if name.casefold().endswith("d.dll")
+            and name[:-5].casefold() + ".dll" in siblings}
+
+
 def copy_qt_runtime_plugins(
     qt_paths: QtInstallPaths,
     stage_dir: Path,
@@ -723,7 +710,8 @@ def copy_qt_runtime_plugins(
             #使用shutil.copytree时，默认会将符号链接当作普通文件复制，
             # 导致mac下framework目录结构被破坏，
             # 所以这里改为先创建符号链接，再复制文件
-            shutil.copytree(src, dst, symlinks=True)
+            shutil.copytree(src, dst, symlinks=True,
+                            ignore=_qt_debug_dlls if platform == "windows" else None)
             info(f"  Qt 插件目录: {rel_path}/")
         else:
             # 👇 处理符号链接（Qt 很关键）
@@ -819,9 +807,18 @@ def prepare_macos_bundle(
     staging_root.mkdir(parents=True)
 
     staged_bundle = staging_root / source_bundle.name
-    shutil.copytree(source_bundle, staged_bundle)
+    shutil.copytree(source_bundle, staged_bundle, symlinks=True)
     clean_macos_deployment(staged_bundle, layout)
     return staged_bundle
+
+
+def prepare_dmg_source(bundle: Path) -> Path:
+    """Image the isolated staging tree in place to keep symlinks and signature xattrs."""
+    root = bundle.parent
+    if not bundle.is_dir() or bundle.is_symlink() or set(root.iterdir()) != {bundle}:
+        raise ValueError(f"Expected only the signed app in DMG staging directory: {root}")
+    (root / "Applications").symlink_to("/Applications", target_is_directory=True)
+    return root
 
 
 def prepare_platform_staging(
@@ -1072,6 +1069,7 @@ def package_macos(
         str(bundle)
     ])
 
+    run(["codesign", "--verify", "--deep", "--strict", str(bundle)])
     ok("签名完成")
     verify_staging(bundle, build_dir, enabled=verify)
 
@@ -1082,17 +1080,14 @@ def package_macos(
     dmg_path = dist_dir / dmg_name
     dist_dir.mkdir(parents=True, exist_ok=True)
 
-    with tempfile.TemporaryDirectory() as tmp:
-        tmp_path = Path(tmp)
-        shutil.copytree(bundle, tmp_path / bundle.name)
-        (tmp_path / "Applications").symlink_to("/Applications")
-        run([
-            "hdiutil", "create",
-            "-volname", f"{app_name} {version}",
-            "-srcfolder", str(tmp_path),
-            "-ov", "-format", "UDZO",
-            str(dmg_path),
-        ])
+    dmg_root = prepare_dmg_source(bundle)
+    run([
+        "hdiutil", "create",
+        "-volname", f"{app_name} {version}",
+        "-srcfolder", str(dmg_root),
+        "-ov", "-format", "UDZO",
+        str(dmg_path),
+    ])
 
     ok(f"DMG: {dmg_path}")
     return dmg_path
@@ -1190,6 +1185,41 @@ def package_linux(
 # =============================================================================
 # Windows 打包
 # =============================================================================
+def windows_app_binary(build_dir: Path, app_binary: str) -> Path:
+    # qt_standard_project_setup defaults to the top-level runtime directory on Windows.
+    for root in (build_dir, build_dir / "app"):
+        for directory in (root / "Release", root):
+            candidate = directory / f"{app_binary}.exe"
+            if candidate.is_file():
+                return candidate
+    raise FileNotFoundError(f"找不到 {app_binary}.exe，请确认构建成功: {build_dir}")
+
+
+def copy_windows_plugins(build_dir: Path, plugin_dir: Path, qml_dir: Path,
+                         modules: list[str]) -> None:
+    """Place Release DLLs beside their manifests, including multi-config builds."""
+    plugin_dir.mkdir(parents=True, exist_ok=True)
+    source = build_dir / "plugins"
+    if (source / "Release").is_dir():
+        source = source / "Release"
+    for plugin in source.glob("*.dll"):
+        shutil.copy2(plugin, plugin_dir / plugin.name)
+
+    for module in modules:
+        source = build_dir / module
+        if not source.is_dir():
+            continue
+        destination = qml_dir / module
+        shutil.copytree(source, destination, ignore=shutil.ignore_patterns(
+            "Debug", "Release", "RelWithDebInfo", "MinSizeRel"))
+        for descriptor in source.rglob("qmldir"):
+            relative = descriptor.parent.relative_to(source)
+            if not (destination / relative / "qmldir").exists():
+                continue
+            for plugin in (descriptor.parent / "Release").glob("*.dll"):
+                shutil.copy2(plugin, destination / relative / plugin.name)
+
+
 def package_windows(
     build_dir: Path,
     dist_dir: Path,
@@ -1206,17 +1236,7 @@ def package_windows(
     version    = _read_version(build_dir)
     pkg_name   = f"{app_name}-{version}-win64"
 
-    # 找可执行文件
-    binary: Optional[Path] = None
-    for candidate in [
-        build_dir / "app" / "Release" / f"{app_binary}.exe",
-        build_dir / "app" / f"{app_binary}.exe",
-    ]:
-        if candidate.exists():
-            binary = candidate
-            break
-    if not binary:
-        die(f"找不到 {app_binary}.exe，请确认构建成功")
+    binary = windows_app_binary(build_dir, app_binary)
 
     stage = prepare_platform_staging(build_dir, "windows", pkg_name)
     plug_dir = stage / layout["plugins"]
@@ -1225,15 +1245,9 @@ def package_windows(
     qml_dir.mkdir(parents=True)
 
     shutil.copy2(binary, stage / f"{app_binary}.exe")
-    for plugin in (build_dir / "plugins").glob("*.dll"):
-        shutil.copy2(plugin, plug_dir / plugin.name)
+    copy_windows_plugins(build_dir, plug_dir, qml_dir, cfg.get("qml_modules", []))
     resource_count = copy_runtime_resources(build_dir, stage, layout, "windows")
     info(f"  运行时清单/元数据/主题: {resource_count} 个文件")
-
-    for module in cfg.get("qml_modules", []):
-        source = build_dir / module
-        if source.is_dir():
-            shutil.copytree(source, qml_dir / module)
 
     resolved_qt = resolve_qt_root(build_dir, qt_dir)
     qt_paths = detect_qt_install_paths(build_dir, resolved_qt)
@@ -1248,10 +1262,14 @@ def package_windows(
         str(wdqt),
         "--qmldir", str(build_dir.parent / "app" / "qml"),
         "--qmldir", str(qml_dir),
+        "--plugindir", str(plug_dir),
         "--release", "--compiler-runtime",
         str(stage / f"{app_binary}.exe"),
     ])
 
+    (stage / "qt.conf").write_text(
+        f"[Paths]\nPrefix=.\nPlugins={layout['plugins']}\nQmlImports={layout['qml']}\n",
+        encoding="utf-8")
     runtime_plugins: list[str] = []
     for paths in cfg.get("qt_runtime_plugins", {}).get("windows", {}).values():
         runtime_plugins.extend(paths)
@@ -1263,7 +1281,8 @@ def package_windows(
         windows_runtime_binaries(stage),
         stage,
         read_windows_runtime_dependencies,
-        [stage, *runtime_dependency_search_roots(build_dir, qt_paths)],
+        [binary.parent, plug_dir, *windows_crt_directories(),
+         *runtime_dependency_search_roots(build_dir, qt_paths)],
         is_windows_system_dependency,
     )
     ok(f"补全 {len(copied)} 个传递运行时依赖")

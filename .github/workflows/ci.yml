@@ -46,6 +46,8 @@ jobs:
             package_glob: '*.zip'
 
     env:
+      PYTHONUTF8: '1'
+      PYTHONDONTWRITEBYTECODE: '1'
       VCPKG_ROOT: ${{ github.workspace }}/vcpkg
       VCPKG_MAX_RETRIES: 5
       X_VCPKG_DOWNLOAD_RETRY_DELAY_SECONDS: 10
@@ -110,6 +112,9 @@ jobs:
             libfontconfig1 \
             libgl1-mesa-dev \
             libglib2.0-0 \
+            libgstreamer-plugins-base1.0-0 \
+            libgstreamer-plugins-bad1.0-0 \
+            libgstreamer-gl1.0-0 \
             libnss3 \
             libpulse0 \
             libxkbcommon-x11-0 \
@@ -122,8 +127,11 @@ jobs:
             libxcb-util1 \
             libxcb-xinerama0 \
             libxcb-xinput0 \
+            nasm \
             ninja-build \
-            patchelf
+            patchelf \
+            pulseaudio \
+            pulseaudio-utils
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -244,6 +252,15 @@ jobs:
         shell: bash
         run: cmake --build --preset "${BUILD_PRESET}" --parallel
 
+      - name: Provide a virtual playback device for Linux audio tests
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          pulseaudio --start --exit-idle-time=-1
+          pactl load-module module-null-sink sink_name=pluginbased rate=48000 channels=2
+          pactl set-default-sink pluginbased
+          echo 'PLUGINBASED_REQUIRE_AUDIO_DEVICE=1' >> "$GITHUB_ENV"
+
       - name: Test
         working-directory: PluginBased
         shell: bash
@@ -314,7 +331,7 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: build_and_package
     runs-on: ubuntu-22.04
     timeout-minutes: 15
@@ -377,6 +394,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
             echo "Release already exists: ${GITHUB_REF_NAME}" >&2

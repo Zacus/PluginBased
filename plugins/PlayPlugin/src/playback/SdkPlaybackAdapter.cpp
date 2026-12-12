@@ -22,9 +22,12 @@ namespace {
 
 std::filesystem::path pathFromUrl(const QUrl& url)
 {
-    return url.isLocalFile()
-        ? std::filesystem::path(url.toLocalFile().toStdString())
-        : std::filesystem::path(url.toString().toStdString());
+    const auto path = url.isLocalFile() ? url.toLocalFile() : url.toString();
+#if defined(Q_OS_WIN)
+    return std::filesystem::path(path.toStdWString());
+#else
+    return std::filesystem::path(path.toStdString());
+#endif
 }
 
 qint64 toMilliseconds(std::chrono::milliseconds value)

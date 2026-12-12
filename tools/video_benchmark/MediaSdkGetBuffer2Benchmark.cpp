@@ -1,6 +1,9 @@
+#include "BenchmarkMain.h"
+#include "BenchmarkProcessStats.h"
 #include "ExperimentalDecoderBufferPool.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <deque>
@@ -14,8 +17,6 @@
 #include <sstream>
 #include <string>
 #include <string_view>
-#include <sys/resource.h>
-#include <sys/utsname.h>
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -84,11 +85,11 @@ std::optional<Options> parseOptions(int argc, char** argv)
             if (argument == "--input") {
                 const auto value = nextValue(index, argc, argv);
                 if (!value) return std::nullopt;
-                options.input = *value;
+                options.input = media_benchmark::pathFromUtf8(*value);
             } else if (argument == "--output") {
                 const auto value = nextValue(index, argc, argv);
                 if (!value) return std::nullopt;
-                options.output = *value;
+                options.output = media_benchmark::pathFromUtf8(*value);
             } else if (argument == "--label") {
                 const auto value = nextValue(index, argc, argv);
                 if (!value) return std::nullopt;
@@ -136,28 +137,6 @@ std::string jsonEscape(std::string_view value)
         }
     }
     return escaped.str();
-}
-
-double timevalSeconds(const timeval& value)
-{
-    return static_cast<double>(value.tv_sec) + static_cast<double>(value.tv_usec) / 1'000'000.0;
-}
-
-std::uint64_t maxRssBytes(const rusage& usage)
-{
-#if defined(__APPLE__)
-    return static_cast<std::uint64_t>(usage.ru_maxrss);
-#else
-    return static_cast<std::uint64_t>(usage.ru_maxrss) * 1024ULL;
-#endif
-}
-
-std::string systemName()
-{
-    utsname information {};
-    if (uname(&information) != 0)
-        return "unknown";
-    return std::string(information.sysname) + " " + information.release + " " + information.machine;
 }
 
 std::string ffmpegError(int error)
@@ -226,7 +205,7 @@ void writeFormats(std::ostream& output, const std::map<std::string, std::uint64_
 
 } // namespace
 
-int main(int argc, char** argv)
+int media_benchmark::run(int argc, char** argv)
 {
     const auto options = parseOptions(argc, argv);
     if (!options) {
@@ -237,7 +216,7 @@ int main(int argc, char** argv)
     }
 
     AVFormatContext* rawFormat = nullptr;
-    int status = avformat_open_input(&rawFormat, options->input.string().c_str(), nullptr, nullptr);
+    int status = avformat_open_input(&rawFormat, pathToUtf8(options->input).c_str(), nullptr, nullptr);
     if (status < 0) {
         std::cerr << "Open input failed: " << ffmpegError(status) << '\n';
         return 1;
@@ -279,8 +258,7 @@ int main(int argc, char** argv)
     if (!packet || !frame)
         return 1;
 
-    rusage usageBefore {};
-    getrusage(RUSAGE_SELF, &usageBefore);
+    const auto usageBefore = media_benchmark::processStats();
     const auto started = std::chrono::steady_clock::now();
     DecodeResult decoded;
     bool decodeSucceeded = true;
@@ -307,8 +285,7 @@ int main(int argc, char** argv)
         decodeSucceeded = consumeFrames(context.get(), frame.get(), *options, decoded);
     }
     const auto elapsed = std::chrono::steady_clock::now() - started;
-    rusage usageAfter {};
-    getrusage(RUSAGE_SELF, &usageAfter);
+    const auto usageAfter = media_benchmark::processStats();
 
     const auto allocatorStats = pool.stats();
     const std::string codecName = codec->name ? codec->name : "unknown";
@@ -321,21 +298,26 @@ int main(int argc, char** argv)
     decoded.heldFrames.clear();
 
     const bool completed = decodeSucceeded && decoded.frames == options->maxVideoFrames;
-    std::filesystem::create_directories(options->output.parent_path());
+    if (!usageBefore || !usageAfter) {
+        std::cerr << "Cannot read process CPU time or peak memory usage\n";
+        return 1;
+    }
+    const auto userMs = usageAfter->userCpuMs - usageBefore->userCpuMs;
+    const auto systemMs = usageAfter->systemCpuMs - usageBefore->systemCpuMs;
+    if (options->output.has_parent_path())
+        std::filesystem::create_directories(options->output.parent_path());
     std::ofstream output(options->output);
     if (!output)
         return 1;
     const double wallMs = std::chrono::duration<double, std::milli>(elapsed).count();
-    const double userMs = (timevalSeconds(usageAfter.ru_utime) - timevalSeconds(usageBefore.ru_utime)) * 1000.0;
-    const double systemMs = (timevalSeconds(usageAfter.ru_stime) - timevalSeconds(usageBefore.ru_stime)) * 1000.0;
     output << std::fixed << std::setprecision(3)
            << "{\n"
            << "  \"schema_version\": 1,\n"
            << "  \"benchmark_kind\": \"get_buffer2_f1\",\n"
            << "  \"label\": \"" << jsonEscape(options->label) << "\",\n"
            << "  \"allocator_mode\": \"" << (options->prototype ? "prototype" : "default") << "\",\n"
-           << "  \"input\": \"" << jsonEscape(std::filesystem::absolute(options->input).string()) << "\",\n"
-           << "  \"system\": \"" << jsonEscape(systemName()) << "\",\n"
+           << "  \"input\": \"" << jsonEscape(pathToUtf8(std::filesystem::absolute(options->input))) << "\",\n"
+           << "  \"system\": \"" << jsonEscape(media_benchmark::systemName()) << "\",\n"
            << "  \"completed\": " << (completed ? "true" : "false") << ",\n"
            << "  \"media\": {\"codec\":\"" << jsonEscape(codecName)
            << "\",\"width\":" << width << ",\"height\":" << height
@@ -347,7 +329,7 @@ int main(int argc, char** argv)
            << "  \"timing\": {\"wall_ms\":" << wallMs
            << ",\"user_cpu_ms\":" << userMs
            << ",\"system_cpu_ms\":" << systemMs
-           << ",\"max_rss_bytes\":" << maxRssBytes(usageAfter) << "},\n"
+           << ",\"max_rss_bytes\":" << usageAfter->maxRssBytes << "},\n"
            << "  \"allocator\": {\"callback_count\":" << allocatorStats.callbackCount
            << ",\"prototype_frame_count\":" << allocatorStats.prototypeFrameCount
            << ",\"fallback_count\":" << allocatorStats.fallbackCount

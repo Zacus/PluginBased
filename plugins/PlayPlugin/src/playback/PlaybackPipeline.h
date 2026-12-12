@@ -20,10 +20,6 @@ namespace media_sdk::audio::ffmpeg {
 class FfmpegAudioTempoProcessor;
 }
 
-namespace media_sdk::platform::macos {
-class CoreAudioAudioOutput;
-}
-
 class PlaybackPipeline : public QObject
 {
     Q_OBJECT
@@ -79,9 +75,7 @@ private:
     void disableNativeVideoRenderingAfterFailure(bool notifySdkSession);
 
     std::unique_ptr<media_sdk::audio::ffmpeg::FfmpegAudioTempoProcessor> m_audioTempoProcessor;
-#if defined(Q_OS_APPLE)
-    std::unique_ptr<media_sdk::platform::macos::CoreAudioAudioOutput> m_sdkAudioOutput;
-#endif
+    std::unique_ptr<media_sdk::runtime::IAudioOutput> m_sdkAudioOutput;
     std::unique_ptr<QtRhiVideoPresenter> m_sdkVideoPresenter;
     std::unique_ptr<SdkPlaybackAdapter> m_sdkAdapter;
 

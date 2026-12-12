@@ -116,7 +116,7 @@ ctest --preset debug
 
 ## 自动化验证
 
-项目启用 CTest，当前注册 54 项检查。验证覆盖宿主、插件、播放 SDK core、runtime、macOS 音频平台层和架构约束：
+项目通过 CTest 验证宿主、插件、播放 SDK、平台音频输出和架构约束。各平台启用的测试有所不同，可用 `ctest --preset debug -N` 查看本机构建的测试清单。
 
 | 范围 | 代表性测试 |
 |---|---|
@@ -124,6 +124,7 @@ ctest --preset debug
 | 播放队列与 seek | `playplugin_frame_queue`、`playplugin_playback_data_bridge`、`playplugin_pending_seek_requests` |
 | Media SDK core | `media_sdk_core_frame_contract`、`media_sdk_core_ffmpeg_integration`、`media_sdk_core_playback_worker` |
 | SDK runtime | `media_sdk_playback_runtime_frame_queue`、`media_sdk_playback_runtime_av_sync_scheduler`、`media_sdk_playback_runtime_player_mock` |
+| Qt 音频与播放集成 | `playplugin_qt_audio_output`、`playplugin_qt_audio_integration` |
 | macOS 音频平台层 | `media_sdk_platform_audio_macos_engine`、`media_sdk_platform_audio_macos_ring_buffer` |
 | 宿主与插件基础能力 | `plugin_metadata_validator`、`plugin_discovery`、`plugin_generator_backend_smoke`、`i18n_architecture_checks` |
 
@@ -133,7 +134,7 @@ ctest --preset debug
 ctest --test-dir build --output-on-failure
 ```
 
-GitHub Actions workflow 位于 `.github/workflows/ci.yml`。CI 在 macOS 上 checkout 本仓库和固定 vcpkg，安装同一份 Qt 6.8.3 官方 kit，`QtQuickComponents` 由 CMake 按锁定提交获取；先通过 Debug Preset 执行 configure、build 和 CTest，再对全新 Release Preset 重复构建/测试，调用 `package.sh` 生成经完整性验证的 DMG 并上传产物。
+[GitHub Actions](.github/workflows/ci.yml) 配置了 macOS、Ubuntu 和 Windows 三个平台。PR 执行 Debug 构建和 CTest。推送到 `main` 或手动触发工作流会执行 Release 构建、CTest、打包和校验，分别生成 DMG、tar.gz 和 zip。版本标签会额外触发发布检查。
 
 ---
 
@@ -211,7 +212,7 @@ language         = en_US    ; 默认 en_US，当前支持 en_US / zh_CN
 ### Media SDK 与播放链路
 
 - `sdk/media_core` 负责 FFmpeg 解封装、解码和帧存储。`sdk/media_playback_session` 编排打开、播放、暂停、定位、降级和结束。
-- `sdk/media_playback_runtime` 管理时钟、音视频同步、队列及排空。当前生产管线使用 macOS 的 `CoreAudioAudioOutput`。无平台音频后端时可以进入页面，打开媒体会提示错误。
+- `sdk/media_playback_runtime` 管理时钟、音视频同步、队列及排空。macOS 使用 `CoreAudioAudioOutput`，Windows 和 Linux 通过 [QtAudioOutput](plugins/PlayPlugin/src/playback/QtAudioOutput.cpp) 使用系统默认音频输出。无音轨的视频可在没有音频设备时播放。带音轨的媒体需要可用的音频设备，详见 [构建与验证说明](BUILD.md#播放与音频设备验证)。
 - `PlayerEngine` 和 `PlaybackPipeline` 通过 `SdkPlaybackAdapter` 调用 SDK。`QtRhiVideoPresenter` 缓存最新一帧，在 GUI 线程向当前 `FFmpegSurface` 提交，场景图负责绘制。
 
 会话生命周期、线程边界和回归测试命令见[播放执行流程](plugins/PlayPlugin/PlayPluginExecutionFlow.md)。

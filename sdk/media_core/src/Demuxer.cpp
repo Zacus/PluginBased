@@ -174,8 +174,10 @@ Result<OpenedMedia> Demuxer::open(const std::filesystem::path& path,
 {
     OpenedMedia media;
     AVFormatContext* rawFormatContext = nullptr;
-    const auto pathString = path.string();
-    int ret = avformat_open_input(&rawFormatContext, pathString.c_str(), nullptr, nullptr);
+    // FFmpeg takes UTF-8 even when the native filesystem uses UTF-16.
+    const auto utf8Path = path.u8string();
+    const auto* pathString = reinterpret_cast<const char*>(utf8Path.c_str());
+    int ret = avformat_open_input(&rawFormatContext, pathString, nullptr, nullptr);
     if (ret < 0)
     {
         return failure(MediaErrorCode::OpenFailed,
@@ -209,7 +211,7 @@ Result<OpenedMedia> Demuxer::open(const std::filesystem::path& path,
     }
 
     const auto* context = media.formatContext.get();
-    const auto* protocol = avio_find_protocol_name(pathString.c_str());
+    const auto* protocol = avio_find_protocol_name(pathString);
     if (media.videoStreamIndex >= 0 && media.audioStreamIndex >= 0
         && context->pb && (context->pb->seekable & AVIO_SEEKABLE_NORMAL)
         && protocol && std::string_view(protocol) == "file"

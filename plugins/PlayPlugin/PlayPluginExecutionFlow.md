@@ -16,7 +16,13 @@ PlayPlugin
                 └── SDK PlaybackSession for the open media
 ```
 
-The page owns the output item, dialog and transient input state. Destroying the page releases its scene graph. The SDK borrows the presenter and audio dependencies until the adapter has stopped the session. The macOS backend uses CoreAudio. A build without a platform backend reports an open error.
+The page owns the output item, dialog and transient input state. Destroying the page releases its scene graph. The SDK borrows the presenter and audio dependencies until the adapter has stopped the session.
+
+## Platform audio
+
+macOS uses CoreAudio. Windows and Linux use `QtAudioOutput` with the default `QAudioSink` device. Windows hands Float32 to Qt for conversion to the endpoint mix format. Linux uses Float32 or converted Int16 at the supplied sample rate and channel count. Each new sink queries the current default device. Video-only playback skips audio device initialization and audio drain. Media with an audio track requires a compatible device.
+
+The Qt worker owns the sink on a dedicated thread. A producer lends one PCM buffer until the worker has written it or cancelled the request. Pause preserves queued audio. A seek flush cancels any pending write, advances the generation and discards the old sink. A concurrent seek waits for fallback device operations before accepting new audio. The audio clock advances by played frames scaled to media time. Video-only playback freezes its clock at EOF. Device failure during playback or drain is reported as an error so the session cannot signal successful EOF for discarded audio.
 
 ## Navigation
 

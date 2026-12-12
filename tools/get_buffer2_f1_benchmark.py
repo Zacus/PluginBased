@@ -66,7 +66,7 @@ def run_once(
         "--hold-video-frames", str(case.get("hold_video_frames", 3)),
         "--timeout-ms", str(case.get("timeout_ms", 120_000)),
     ]
-    completed = subprocess.run(command, text=True, capture_output=True)
+    completed = subprocess.run(command, encoding="utf-8", errors="replace", capture_output=True)
     if completed.returncode != 0:
         fail(
             f"{case['id']} {mode} failed ({completed.returncode})\n"

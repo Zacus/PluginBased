@@ -6,6 +6,10 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_AUTOMOC ON)
 set(CMAKE_AUTORCC ON)
 
+if(MSVC)
+    add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/utf-8>)
+endif()
+
 option(PLUGINBASED_OFFICIAL_BUILD "Require clean, matching tagged source" OFF)
 set(PLUGINBASED_EXPECTED_TAG "" CACHE STRING "Expected vMAJOR.MINOR.PATCH release tag")
 
@@ -122,6 +126,11 @@ add_subdirectory(sdk/media_core)
 add_subdirectory(sdk/media_playback_runtime)
 add_subdirectory(sdk/media_audio_ffmpeg)
 add_subdirectory(sdk/media_playback_session)
+# PlayPlugin links these static libraries into a loadable module.
+set_target_properties(
+    media_sdk_core media_sdk_playback_runtime media_sdk_audio_ffmpeg media_sdk_playback_session
+    PROPERTIES POSITION_INDEPENDENT_CODE ON
+)
 add_subdirectory(tools/video_benchmark)
 if(APPLE)
     add_subdirectory(sdk/media_platform_audio_macos)
@@ -132,17 +141,31 @@ endif()
 # 确保运行时 QML 引擎能通过 QML_IMPORT_PATH 找到它们。
 set(QTC_QML_OUTPUT_BASE "${CMAKE_BINARY_DIR}" CACHE PATH "" FORCE)
 include(FetchContent)
+if(MSVC)
+    set_target_properties(PluginBasedLogger PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
+    get_target_property(_qt_core_type Qt6::Core TYPE)
+    if(_qt_core_type STREQUAL "SHARED_LIBRARY")
+        # Populate only. Build the DLLs from a copy with explicit API exports.
+        set(_qtc_fetch_only SOURCE_SUBDIR pluginbased-fetch-only)
+    endif()
+endif()
 FetchContent_Declare(
     QtQuickComponents
     GIT_REPOSITORY https://github.com/Zacus/QtQuickComponents.git
     GIT_TAG e91f737666f9cfc8472a40de01f660a0bd8019fb
+    ${_qtc_fetch_only}
 )
 # The host owns the Qt version/policy baseline. Prevent the embedded project
 # from replacing it with qt_standard_project_setup()'s version-agnostic default.
 set(QT_NO_STANDARD_PROJECT_SETUP ON)
 FetchContent_MakeAvailable(QtQuickComponents)
+FetchContent_GetProperties(QtQuickComponents
+    SOURCE_DIR PLUGINBASED_QTC_SOURCE_DIR BINARY_DIR _qtc_binary_dir)
+if(_qtc_fetch_only)
+    include(cmake/QtQuickComponentsMsvc.cmake)
+    pluginbased_add_qtc_dll("${PLUGINBASED_QTC_SOURCE_DIR}" "${_qtc_binary_dir}")
+endif()
 unset(QT_NO_STANDARD_PROJECT_SETUP)
-FetchContent_GetProperties(QtQuickComponents SOURCE_DIR PLUGINBASED_QTC_SOURCE_DIR)
 
 set(PLUGINBASED_THEME_SOURCE_DIR "${PLUGINBASED_QTC_SOURCE_DIR}/themes")
 set(PLUGINBASED_THEME_OUTPUT_DIR "${CMAKE_BINARY_DIR}/themes")
@@ -265,7 +288,7 @@ if(BUILD_TESTING)
         WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
     )
     add_test(NAME plugin_generator_checks
-        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tests/plugin_generator_checks.py"
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tests/plugin_generator_checks.py" --source-only
         WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
     )
     add_test(NAME host_plugin_generator_decoupling_checks
@@ -467,6 +490,16 @@ if(BUILD_TESTING)
         WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
     )
     set(PLAYPLUGIN_TEST_SRC "${PLAYPLUGIN_TEST_PLUGIN_ROOT}/PlayPlugin/src")
+    add_library(PlayPluginQtAudioTestSupport STATIC "${PLAYPLUGIN_TEST_SRC}/playback/QtAudioOutput.cpp")
+    target_include_directories(PlayPluginQtAudioTestSupport PUBLIC "${PLAYPLUGIN_TEST_SRC}")
+    target_link_libraries(PlayPluginQtAudioTestSupport PUBLIC Qt6::Multimedia media_sdk::playback_runtime)
+
+    add_executable(PlayPluginQtAudioOutputTest tests/tst_playplugin_qt_audio_output.cpp)
+    target_link_libraries(PlayPluginQtAudioOutputTest PRIVATE PlayPluginQtAudioTestSupport Qt6::Test)
+    pluginbased_enable_test_assertions(PlayPluginQtAudioOutputTest)
+    add_test(NAME playplugin_qt_audio_output COMMAND PlayPluginQtAudioOutputTest)
+    set_tests_properties(playplugin_qt_audio_output PROPERTIES TIMEOUT 30)
+
     function(add_playplugin_playback_test target test_name source)
         add_executable(${target}
             ${source}
@@ -492,12 +525,25 @@ if(BUILD_TESTING)
         if(APPLE)
             target_link_libraries(${target} PRIVATE
                 media_sdk::platform_audio_macos "-framework CoreVideo")
+        else()
+            target_link_libraries(${target} PRIVATE PlayPluginQtAudioTestSupport)
         endif()
         pluginbased_enable_test_assertions(${target})
         add_test(NAME ${test_name} COMMAND ${target})
         set_tests_properties(${test_name} PROPERTIES TIMEOUT 30)
     endfunction()
     add_playplugin_playback_test(PlayPluginPlaybackTest playplugin_playback tests/tst_playplugin_playback.cpp)
+
+    add_playplugin_playback_test(PlayPluginQtAudioIntegrationTest playplugin_qt_audio_integration
+        tests/tst_playplugin_qt_audio_integration.cpp)
+    target_sources(PlayPluginQtAudioIntegrationTest PRIVATE
+        "${PLAYPLUGIN_TEST_SRC}/playback/PlayPluginSession.cpp"
+        "${PLAYPLUGIN_TEST_SRC}/model/PlaylistModel.cpp")
+    target_compile_definitions(PlayPluginQtAudioIntegrationTest PRIVATE PLAYPLUGIN_TEST_QT_AUDIO)
+    if(APPLE)
+        target_link_libraries(PlayPluginQtAudioIntegrationTest PRIVATE PlayPluginQtAudioTestSupport)
+    endif()
+    set_tests_properties(playplugin_qt_audio_integration PROPERTIES TIMEOUT 45)
 
     add_playplugin_playback_test(PlayPluginSessionTest playplugin_session tests/tst_playplugin_session.cpp)
     target_sources(PlayPluginSessionTest PRIVATE
@@ -555,4 +601,13 @@ if(BUILD_TESTING)
         PlayPluginSdkPlaybackAdapterTest
         PlayPluginVideoFrameBridgeTest
     )
+    if(WIN32)
+        # A plain Qt kit is not on PATH. Resolve the DLL directories per configuration.
+        get_property(_host_tests DIRECTORY PROPERTY TESTS)
+        set_property(TEST ${_host_tests} APPEND PROPERTY ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>"
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:PluginBasedLogger>"
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:QtQuickComponents>"
+        )
+    endif()
 endif()
