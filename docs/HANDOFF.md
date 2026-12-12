@@ -1,27 +1,27 @@
 # PluginBased 开发交接
 
-2026-12-12 · `feature` 分支 · 产品版本 `1.0.0` · 播放修复 `6a388b0` · CI 修复 `467f5b4`
+2026-12-12 · `feature` 分支 · 产品版本 `1.0.0` · 播放复审修复 `f0fb8ca` · CI 修复 `467f5b4`
 
 ## 1. 接手摘要
 
-**PlayPlugin 已完成快进落点和跨页音频恢复验收。** 片尾快进后立即返回主页，再进入播放器会看到末帧并保持暂停。正常播放中离页会暂停，重进并成功绑定新输出后从原位置续播。手动暂停、停止、播放失败或播放结束后不会自动播放。退出应用后会话结束。
+**PlayPlugin 复审发现的五项问题均已修复。** 播放中定位后立即暂停会显示目标帧，1.5 倍速快进到片尾可正常结束。明确跳到片尾后立即离页，重进会看到末帧并保持暂停。若只是流的起始时间戳让进度提前到顶，离页再返回仍可续播。故障处理和预览内存上限见第 2.6 节。
 
 **下一步是验证三平台 CI。** 本地已修复远端运行 #51 的解析错误，尚未推送。集成时按第 6 节选择验证方式，并记录实际运行的提交号。
 
 | 接手事项 | 结论 | 入口 |
 |---|---|---|
 | 页面与播放会话 | 插件持有会话，页面可销毁。产品行为已确定并有回归测试 | [设计](superpowers/specs/2026-08-30-playplugin-persistent-session-design.md) · [实施计划](superpowers/plans/2026-08-30-playplugin-persistent-session.md) · [执行流程](../plugins/PlayPlugin/PlayPluginExecutionFlow.md) |
-| macOS 本地验证 | 本轮 Debug、Release 各 63/63 通过，另有上轮 320 次静音往返记录 | 第 5.4、5.5 节 |
-| 播放验收 | 已核对快进目标帧、末帧、重进状态及音视频和纯音频的系统回录 | 第 5.5 节 |
+| macOS 本地验证 | 本轮 Debug、Release 各 63/63 通过，5 项重点回归各通过 20 轮。另有 572 组独立测试 | 第 5.6、9 节 |
+| 播放验收 | 本轮通过 22 组实际插件场景和 48 次帧号检查。此前另有 320 次静音往返及 MP4、WAV 系统回录 | 第 5.4–5.6 节 |
 | 跨平台 | Windows、Linux 缺少默认播放后端。远端工作流解析失败，本地已修，待三平台运行 | 第 6、7 节 |
-| 发布 | 本地验收包带 `dirty` 标记。远端已有 `v1.0.0`，下次正式发布需确定新版本 | 第 5.5、6 节 |
+| 发布 | 最新本地验收包为 `PluginBased-Playback`，带 `dirty` 标记。远端已有 `v1.0.0`，下次正式发布需确定新版本 | 第 5.6、6 节 |
 
 ### 交接时的 Git 快照
 
-本轮验收时已执行 `git fetch --all --prune`。以下计数包含本次交接文档提交。单独核对代码和工作流时，可用本文的父提交 `467f5b4` 作为固定基准。
+以下计数基于本地保存的远端跟踪引用，包含本次交接文档提交。用 `git diff 23d9b92..f0fb8ca` 可单独查看复审后的代码和测试改动。
 
-- 相对 `origin/feature`（`5d28d39`）领先 7 个提交、落后 0 个。上轮到 `d248275` 为止有 4 个提交，本轮新增播放修复 `6a388b0`、CI 修复 `467f5b4` 和本文。
-- 相对 `origin/develop`（`80801f3`）领先 81 个、落后 2 个。对方独有的 `261dfab` 和 `80801f3` 均为合并提交，各自文件树与第二父提交相同，未发现需要补入的独有源码。
+- 相对 `origin/feature`（`5d28d39`）领先 9 个提交、落后 0 个。上轮交接为 `23d9b92`，本轮新增播放修复 `f0fb8ca` 和本文。
+- 相对 `origin/develop`（`80801f3`）领先 83 个、落后 2 个。对方独有的 `261dfab` 和 `80801f3` 均为合并提交，各自文件树与第二父提交相同，未发现需要补入的独有源码。
 - 合并前按第 9 节刷新引用并复核目标分支规则。本轮未推送、未改标签。
 
 ## 2. 已完成的功能与修复
@@ -83,6 +83,20 @@
 `05d5d78` 清空 [.vscode/settings.json](../.vscode/settings.json) 中的 `cmake.buildArgs`，避免继承用户级 `-D` 参数，并补充了 [CI 契约测试](../tests/ci_ctest_checks.py)。`2308f5e` 复用组件库的主题复制目标，避免并行写入同一资源。
 
 `342c5b8` 同时收录了[会话设计](superpowers/specs/2026-08-30-playplugin-persistent-session-design.md)和[实施计划](superpowers/plans/2026-08-30-playplugin-persistent-session.md)。逐项回归命令及实机验收记录见实施计划，尚待完成的工作见本文第 8 节。
+
+### 2.6 播放复审修复（`f0fb8ca`）
+
+| 触发条件 | 修复后的行为 | 代码入口 |
+|---|---|---|
+| TS 进度先到片长，实际仍在播放 | 导航续播依据真实结束状态和明确的片尾定位请求。末帧回调不会把片尾进度往回拉。新定位、手动播放或换片可覆盖旧请求 | [PlayerEngine](../plugins/PlayPlugin/src/playback/PlayerEngine.cpp) |
+| 播放中定位后立即暂停，音频先确认请求 | 继续取出目标视频帧，暂存裁剪后的音频，恢复播放时先按原顺序交付。新定位或关闭媒体会清空暂存 | [DecodeWorker](../sdk/media_core/src/DecodeWorker.cpp) · [SeekPrerollGate](../sdk/media_core/src/SeekPrerollGate.h) |
+| 推帧返回 `Cancelled` 或 `Closed` | 普通解码、暂停预滚和 EOF 排空均停止本轮交付，避免继续发送尾帧和 EOF。队列关闭只报告一次错误 | [解码回归](../sdk/media_core/tests/tst_media_core_playback_worker.cpp) |
+| 倍速处理失败时仍有预览帧等待显示 | 撤销预览并暂停。旧时间线的呈现失败回调不能触发新定位的 CPU 降级 | [RuntimePlayer](../sdk/media_playback_runtime/src/RuntimePlayer.cpp) |
+| 片尾音频过短，变速滤镜接受输入但没有输出样本 | 首个音频间隙只处理一次，定位目标继续作为当前时间线的时钟下限。暂停时回退到 CPU 呈现也保留有效位置 | [SeekClockAnchor](../sdk/media_playback_runtime/src/SeekClockAnchor.h) · [时钟回归](../sdk/media_playback_runtime/tests/tst_seek_clock_anchor.cpp) |
+
+**音轨先结束时的处理。** 音频已排空，或解码线程因视频队列已满而阻塞、音频无积压且时钟等待后仍未前进时，运行时用视频时钟调度余帧。重新写入音频后清除临时时钟。队列重置时，即使新队列已经填满，旧时间线的写入者也会退出。见 [RuntimeFrameQueue](../sdk/media_playback_runtime/src/RuntimeFrameQueue.h) 和[队列回归](../sdk/media_playback_runtime/tests/tst_runtime_frame_queue.cpp)。
+
+**暂停预览的内存边界。** 暂存的解码音频样本和帧对象合计约 8 MiB 时停止预滚。若视频极稀疏，此时仍未取到目标帧，定位请求会先完成，恢复播放后才继续取帧。此预算与第 2.4 节解封装器的压缩包预读预算分别计算。
 
 ## 3. 既有工程决策
 
@@ -230,7 +244,7 @@ python3 tools/verify.py --stage-dir build-release/_package_macos/PluginBasedApp.
 
 若 macOS ARM64 上 Qt 测试提示 `Incompatible processor ... neon`，先检查执行环境是否限制了 `sysctl`。此前同一二进制在允许查询处理器能力的本机终端通过。
 
-### 5.5 2026-12-12 快进、末帧与音频恢复验收
+### 5.5 2026-12-12 快进、末帧与音频恢复验收（`6a388b0`）
 
 **快进落点。** 本地 Qt 驱动载入实际插件，用鼠标事件点击快进按钮、拖动进度条，从窗口画面读取二进制帧号。样本为 20 秒、25 fps 的 H.264 视频，共 500 帧，从 0 编号。普通定位取时间戳不早于目标的第一帧，片尾取第 499 帧。驱动和生成的样本位于本机临时目录，未纳入仓库。
 
@@ -254,6 +268,22 @@ Metal 音视频、OpenGL CPU 帧音视频和 Metal 纯视频各跑 5 组，共 1
 **构建与回归。** macOS arm64、Qt 6.8.3 下 Debug 和 Release 各 63/63 通过。`playplugin_session`、`playplugin_playback`、`playplugin_sdk_playback_adapter`、`media_sdk_core_playback_worker`、`media_sdk_playback_runtime_player_mock` 各连续通过 20 轮 Debug 测试。旧日志中的呈现计数断言已在 `2308f5e` 改为等待诊断更新。本轮手动启动 Debug 宿主，确认加载两个插件、可进入播放器并正常退出。
 
 **验收包。** `dist/PluginBased-Local-1.0.0-macOS.dmg` 在 `6a388b0` 和 `467f5b4` 提交前生成，包内构建身份仍为 `1.0.0+gd248275d.dirty`，仅供本地验收。通过 `package.sh --skip-build --config` 指定临时配置，仅将归档名和卷标中的名称改为 `PluginBased-Local`，保留第 5.4 节的原归档。独立复核了 169 个二进制文件、本地 ad hoc 签名及 DMG 完整性。SHA-256 为 `b15057aef217f38344c94dc68cdd70b229e1e2905e4b7c822a3ad521b2661342`。未公证、未发布。
+
+### 5.6 2026-12-12 复审后的回归验收（`f0fb8ca`）
+
+**实际插件。** 在 macOS arm64、Qt 6.8.3 上，Metal 音视频、OpenGL CPU 帧音视频和 Metal 纯视频各跑 7 组，另跑 1 组 Metal TS 导航。共 22 组通过，48 次帧号检查全部一致。沿用第 5.5 节的 25 fps 帧号样本，本轮插件测试静音，未重复系统回录。
+
+| 复测操作 | 观察结果 |
+|---|---|
+| 播放中分别定位到 5010、8510、11510、13010、15010 ms，发出定位请求后立即暂停 | 三种路径均显示第 126、213、288、326、376 帧，保持暂停 |
+| 切到 1.5 倍速，在剩余不足 3 秒时点击快进 | 三种路径均停在 20000 ms、第 499 帧，快进禁用，EOF 恰好一次 |
+| 播放起始时间戳非零的 TS，进度到顶但仍有画面时离页再返回 | 离页前第 74 帧，返回后第 89 帧。两次位置均为 4080/4080 ms，均在播放且未收到 EOF。此样本要核对帧号和状态，进度条仍可能提前到顶 |
+
+**独立压力测试。** 使用真实 FFmpeg 解码和变速、CoreAudio 环形缓冲区，模拟设备读出和画面呈现。96 组队列压力、432 组片尾定位和 44 组立即暂停再恢复共 572 组通过，均检查末帧时间戳及单次 EOF。压力样本覆盖 0.5、1、1.5、2 倍速，视频队列容量 1、8、16 帧，以及音频仅 320 ms、视频长 1.6 秒的情况。部分 H.264 样本回退到软件解码。独立驱动及媒体留在临时目录，未纳入仓库或 CTest。
+
+**构建与检测。** Debug 和 Release 各做了两轮全量回归，每轮 63/63 项 CTest 通过。第 9 节最后一组 5 项 Debug 测试各连续通过 20 轮。手动启动 Debug 宿主，确认两个插件成功加载，应用正常退出。解码工作线程、运行时播放器模拟测试和帧队列测试通过 UBSan 检查。ASan 超时和 TSan 初始化崩溃在最小程序上也能复现，未取得这两项检测结果。设备故障由模拟测试覆盖。
+
+**本地验收包。** `dist/PluginBased-Playback-1.0.0-macOS.dmg` 由 `f0fb8ca` 提交前的工作区生成，包内身份为 `1.0.0+g23d9b922.dirty`。通过临时打包配置单独命名，保留前两份归档。已通过 169 个二进制文件的依赖检查、本地 ad hoc 签名及 DMG 完整性校验，未公证、未发布。SHA-256 为 `532b68167f841af16388d134ed6df37ba826a03b468b2da4e2152ac242d964db`。
 
 ## 6. CI 与发布行为
 
@@ -308,6 +338,10 @@ ctest --test-dir build --output-on-failure --no-tests=error \
 # 复跑第 5.5 节的 5 项时序回归，每项连续 20 轮
 ctest --test-dir build --output-on-failure --no-tests=error --repeat until-fail:20 \
   -R '^(playplugin_(session|playback|sdk_playback_adapter)|media_sdk_(core_playback_worker|playback_runtime_player_mock))$'
+
+# 复跑第 5.6 节的会话、解码、播放时序、帧队列和定位时钟测试
+ctest --test-dir build --output-on-failure --no-tests=error --repeat until-fail:20 --parallel 3 \
+  -R '^(playplugin_session|media_sdk_core_playback_worker|media_sdk_playback_runtime_player_mock|media_sdk_playback_runtime_frame_queue|media_sdk_playback_runtime_seek_clock_anchor)$'
 ```
 
 遇到离页或重进问题，先检查 `PluginPage` 的激活通知、`PlayPluginSession` 的续播意图及输出绑定。若媒体状态异常，再沿第 4.3 节的调用链核对会话、命令和时间线编号。画面异常时同时核对 presenter 的绑定编号与内容编号。
